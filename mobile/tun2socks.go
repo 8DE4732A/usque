@@ -22,6 +22,7 @@ import (
 	"log"
 	"net"
 	"net/netip"
+	"strconv"
 	"sync"
 	"time"
 
@@ -302,23 +303,10 @@ func dialTCP(ctx context.Context, firstHop, upstreamSocks5 string, dst netip.Add
 
 	if upstreamSocks5 != "" {
 		// First hop: CONNECT to the upstream proxy address.
-		upAddr, err := netip.ParseAddrPort(upstreamSocks5)
+		upAddr, err := parseAddrPort(upstreamSocks5)
 		if err != nil {
-			// Fall back to host:port parsing.
-			host, port, e := net.SplitHostPort(upstreamSocks5)
-			if e != nil {
-				_ = conn.Close()
-				return nil, fmt.Errorf("parse upstreamSocks5: %w", err)
-			}
-			ips, e := net.LookupHost(host)
-			if e != nil || len(ips) == 0 {
-				_ = conn.Close()
-				return nil, fmt.Errorf("resolve %s: %w", host, e)
-			}
-			var p uint16
-			fmt.Sscanf(port, "%d", &p)
-			ip, _ := netip.ParseAddr(ips[0])
-			upAddr = netip.AddrPortFrom(ip, p)
+			_ = conn.Close()
+			return nil, fmt.Errorf("parse upstreamSocks5: %w", err)
 		}
 		if err := socks5Connect(conn, upAddr); err != nil {
 			_ = conn.Close()
@@ -471,20 +459,29 @@ func dialTCPRaw(ctx context.Context, firstHop, upstreamSocks5 string) (net.Conn,
 func parseAddrPort(hostport string) (netip.AddrPort, error) {
 	ap, err := netip.ParseAddrPort(hostport)
 	if err == nil {
+		if ap.Port() == 0 {
+			return netip.AddrPort{}, fmt.Errorf("invalid port in %q", hostport)
+		}
 		return ap, nil
 	}
 	host, portStr, e := net.SplitHostPort(hostport)
 	if e != nil {
 		return netip.AddrPort{}, fmt.Errorf("parse %q: %w", hostport, e)
 	}
+	port, e := strconv.ParseUint(portStr, 10, 16)
+	if e != nil || port == 0 {
+		return netip.AddrPort{}, fmt.Errorf("invalid port in %q", hostport)
+	}
 	ips, e := net.LookupHost(host)
-	if e != nil || len(ips) == 0 {
+	if e != nil {
 		return netip.AddrPort{}, fmt.Errorf("resolve %q: %w", host, e)
 	}
-	ip, _ := netip.ParseAddr(ips[0])
-	var port uint16
-	fmt.Sscanf(portStr, "%d", &port)
-	return netip.AddrPortFrom(ip, port), nil
+	for _, addr := range ips {
+		if ip, e := netip.ParseAddr(addr); e == nil {
+			return netip.AddrPortFrom(ip, uint16(port)), nil
+		}
+	}
+	return netip.AddrPort{}, fmt.Errorf("resolve %q: no IP addresses", host)
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -580,8 +577,8 @@ func (e *channelEndpoint) SetMTU(mtu uint32) {
 	e.mu.Unlock()
 }
 func (e *channelEndpoint) Capabilities() stack.LinkEndpointCapabilities { return 0 }
-func (e *channelEndpoint) MaxHeaderLength() uint16                       { return 0 }
-func (e *channelEndpoint) LinkAddress() tcpip.LinkAddress                { return e.linkAddr }
+func (e *channelEndpoint) MaxHeaderLength() uint16                      { return 0 }
+func (e *channelEndpoint) LinkAddress() tcpip.LinkAddress               { return e.linkAddr }
 func (e *channelEndpoint) SetLinkAddress(addr tcpip.LinkAddress) {
 	e.mu.Lock()
 	e.linkAddr = addr

@@ -34,7 +34,6 @@ type TunnelController struct {
 	cancel      context.CancelFunc
 	status      string
 	done        chan struct{}
-	started     bool
 	socksServer socksShutdowner
 	tunDevice   *fdTunDevice // non-nil while VPN mode is running; closed by Stop() to unblock ReadPacket
 }

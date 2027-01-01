@@ -13,7 +13,7 @@ func TestConnTrackerProtectBeforeConnect(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer listener.Close()
+	defer func() { _ = listener.Close() }()
 	called := false
 	tracker := &connTracker{socketProtect: func(fd int) bool { called = true; return false }}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
