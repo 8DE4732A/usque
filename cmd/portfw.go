@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/netip"
+	"strconv"
 	"time"
 
 	"github.com/Diniboy1123/usque/api"
@@ -319,7 +320,7 @@ var portFwCmd = &cobra.Command{
 // Returns:
 //   - error: An error if port forwarding fails; otherwise, nil.
 func forwardPort(netstackNet *netstack.Net, pm internal.PortMapping, isRemote bool) error {
-	localAddrPort, err := netip.ParseAddrPort(fmt.Sprintf("%s:%d", pm.BindAddress, pm.LocalPort))
+	localAddrPort, err := netip.ParseAddrPort(net.JoinHostPort(pm.BindAddress, strconv.Itoa(pm.LocalPort)))
 	if err != nil {
 		return fmt.Errorf("invalid local address: %w", err)
 	}
@@ -345,7 +346,7 @@ func forwardPort(netstackNet *netstack.Net, pm internal.PortMapping, isRemote bo
 		}
 	} else {
 		// Local forwarding: Listen on local machine
-		listener, err := net.Listen("tcp", fmt.Sprintf("%s:%d", pm.BindAddress, pm.LocalPort))
+		listener, err := net.Listen("tcp", net.JoinHostPort(pm.BindAddress, strconv.Itoa(pm.LocalPort)))
 		if err != nil {
 			return fmt.Errorf("failed to listen on %s:%d: %w", pm.BindAddress, pm.LocalPort, err)
 		}
@@ -375,7 +376,7 @@ func forwardPort(netstackNet *netstack.Net, pm internal.PortMapping, isRemote bo
 func handleConnection(localConn net.Conn, pm internal.PortMapping, isRemote bool, tunNet *netstack.Net) {
 	defer func() { _ = localConn.Close() }()
 
-	remoteAddrPort, err := netip.ParseAddrPort(fmt.Sprintf("%s:%d", pm.RemoteIP, pm.RemotePort))
+	remoteAddrPort, err := netip.ParseAddrPort(net.JoinHostPort(pm.RemoteIP, strconv.Itoa(pm.RemotePort)))
 	if err != nil {
 		log.Printf("Invalid remote address: %v", err)
 		return
@@ -411,7 +412,7 @@ func init() {
 	portFwCmd.Flags().StringP("sni-address", "s", internal.ConnectSNI, "SNI address to use for MASQUE connection")
 	portFwCmd.Flags().DurationP("keepalive-period", "k", 30*time.Second, "Keepalive period for MASQUE connection")
 	portFwCmd.Flags().IntP("mtu", "m", 1280, "MTU for MASQUE connection")
-	portFwCmd.Flags().Uint16P("initial-packet-size", "i", 0, "Custom initial packet size for MASQUE connection (default: auto with PMTU discovery)")
+	portFwCmd.Flags().Uint16P("initial-packet-size", "i", 0, "Initial (minimum) QUIC packet size for MASQUE connection; values below 1350 are raised to 1350. PMTU discovery stays enabled")
 	portFwCmd.Flags().DurationP("reconnect-delay", "r", 1*time.Second, "Delay between reconnect attempts")
 	portFwCmd.Flags().Bool("http2", false, "Use HTTP/2 over TCP+TLS instead of HTTP/3 over QUIC."+config.EndpointHelpSuffixH2)
 	portFwCmd.Flags().Bool("insecure", false, "Disable endpoint certificate pinning and trust any certificate")

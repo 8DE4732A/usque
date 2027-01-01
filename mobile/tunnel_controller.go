@@ -40,7 +40,7 @@ type TunnelController struct {
 }
 
 type socksShutdowner interface {
-	Shutdown()
+	Close() error
 }
 
 // NewTunnelController creates a new idle TunnelController.
@@ -82,7 +82,7 @@ func (c *TunnelController) Stop() {
 	cancel()
 
 	if socks != nil {
-		socks.Shutdown()
+		_ = socks.Close()
 	}
 	// Close the tun fd to unblock any ReadPacket call that is parked in a blocking read.
 	if tun != nil {
@@ -187,9 +187,9 @@ func (c *TunnelController) StartSocks(configJson, listenAddr, dnsAddrs, sni stri
 			c.setStatus(statusIdle)
 		}()
 
-		var protectFn func(fd int)
+		var protectFn func(fd int) bool
 		if protector != nil {
-			protectFn = func(fd int) { protector.Protect(fd) }
+			protectFn = protector.Protect
 		}
 		maintainCfg := api.MaintainTunnelConfig{
 			TLSConfig:       tlsCfg,

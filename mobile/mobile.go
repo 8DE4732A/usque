@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -64,9 +65,10 @@ func EnrollDevice(accountJson, deviceName string) (string, error) {
 		return "", fmt.Errorf("USQUE_ERR_CONFIG: failed to generate key pair: %w", err)
 	}
 
-	updatedAccountData, apiErr, err := api.EnrollKey(accountData, publicKey, deviceName)
+	updatedAccountData, err := api.EnrollKey(accountData.ID, accountData.Token, publicKey, deviceName)
 	if err != nil {
-		if apiErr != nil && apiErr.HasErrorMessage(models.InvalidPublicKey) {
+		var apiErr *models.APIError
+		if errors.As(err, &apiErr) && apiErr.HasErrorCode(models.InvalidPublicKey) {
 			return "", fmt.Errorf("USQUE_ERR_INVALID_PUBKEY: %s", apiErr.ErrorsAsString("; "))
 		}
 		if apiErr != nil {
@@ -85,7 +87,6 @@ func EnrollDevice(accountJson, deviceName string) (string, error) {
 		EndpointH2V4:   config.DefaultEndpointH2V4,
 		EndpointH2V6:   "",
 		EndpointPubKey: updatedAccountData.Config.Peers[0].PublicKey,
-		License:        updatedAccountData.Account.License,
 		ID:             updatedAccountData.ID,
 		AccessToken:    accountData.Token,
 		IPv4:           updatedAccountData.Config.Interface.Addresses.V4,
@@ -130,11 +131,7 @@ func EnrollExisting(configJson, jwt string) (string, error) {
 		return "", err
 	}
 
-	// GetEcPrivateKey reads config.AppConfig, not the receiver — set it temporarily.
-	saved := config.AppConfig
-	config.AppConfig = cfg
 	privKey, err := cfg.GetEcPrivateKey()
-	config.AppConfig = saved
 	if err != nil {
 		return "", fmt.Errorf("USQUE_ERR_CONFIG: failed to get private key: %w", err)
 	}
@@ -152,9 +149,10 @@ func EnrollExisting(configJson, jwt string) (string, error) {
 		ID:    cfg.ID,
 	}
 
-	updatedAccountData, apiErr, err := api.EnrollKey(accountData, publicKey, "Android")
+	updatedAccountData, err := api.EnrollKey(accountData.ID, accountData.Token, publicKey, "Android")
 	if err != nil {
-		if apiErr != nil && apiErr.HasErrorMessage(models.InvalidPublicKey) {
+		var apiErr *models.APIError
+		if errors.As(err, &apiErr) && apiErr.HasErrorCode(models.InvalidPublicKey) {
 			return "", fmt.Errorf("USQUE_ERR_INVALID_PUBKEY: %s", apiErr.ErrorsAsString("; "))
 		}
 		if apiErr != nil {
@@ -175,7 +173,6 @@ func EnrollExisting(configJson, jwt string) (string, error) {
 		EndpointH2V4:   h2v4,
 		EndpointH2V6:   cfg.EndpointH2V6,
 		EndpointPubKey: updatedAccountData.Config.Peers[0].PublicKey,
-		License:        updatedAccountData.Account.License,
 		ID:             updatedAccountData.ID,
 		AccessToken:    cfg.AccessToken,
 		IPv4:           updatedAccountData.Config.Interface.Addresses.V4,
@@ -205,12 +202,6 @@ func buildTLSConfig(cfg config.Config, sni string) (*tls.Config, error) {
 	if sni == "" {
 		sni = internal.ConnectSNI
 	}
-
-	// GetEcPrivateKey / GetEcEndpointPublicKey read config.AppConfig, not the receiver.
-	// Temporarily set AppConfig so the methods use the right values.
-	saved := config.AppConfig
-	config.AppConfig = cfg
-	defer func() { config.AppConfig = saved }()
 
 	privKey, err := cfg.GetEcPrivateKey()
 	if err != nil {
@@ -256,11 +247,7 @@ func parseDNSAddrs(dnsAddrs string) ([]netip.Addr, error) {
 
 // selectEndpoint picks the right net.Addr from config based on mode/IPv6 flag.
 func selectEndpoint(cfg config.Config, useHTTP2, useIPv6 bool, connectPort int) (net.Addr, error) {
-	saved := config.AppConfig
-	config.AppConfig = cfg
-	defer func() { config.AppConfig = saved }()
-
-	ep, err := config.SelectEndpointFromConfig(useHTTP2, useIPv6, connectPort)
+	ep, err := cfg.SelectEndpoint(useHTTP2, useIPv6, connectPort)
 	if err != nil {
 		return nil, fmt.Errorf("USQUE_ERR_CONFIG: %w", err)
 	}
