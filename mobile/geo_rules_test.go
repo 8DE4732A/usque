@@ -3,6 +3,7 @@ package mobile
 import (
 	"context"
 	"encoding/binary"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -170,5 +171,83 @@ func TestGeoStrictWireTypesAndBoundedIndexes(t *testing.T) {
 		} else if _, err := parseGeoIP(data, 1); err == nil {
 			t.Fatal("IP exceeded index limit")
 		}
+	}
+}
+
+// After evaluating a GEOIP rule, dialing must use that exact IP even
+// when the selected outbound differs from the DNS lookup's outbound.
+func TestGeoIPFallbackRetainsCheckedAddress(t *testing.T) {
+	ipPath := filepath.Join(t.TempDir(), "geoip.dat")
+	if err := os.WriteFile(ipPath, geoTestGroup("US", geoCIDR("203.0.113.0/24")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	checked := netip.MustParseAddr("192.0.2.17")
+	host := "candidate.test"
+	for _, text := range []string{
+		"GEOIP,US,WARP\nMATCH,DIRECT",
+		"GEOIP,US,WARP\nDOMAIN,candidate.test,DIRECT\nMATCH,WARP",
+		"GEOIP,US,DIRECT\nMATCH,WARP",
+		"GEOIP,US,DIRECT",
+	} {
+		t.Run(text, func(t *testing.T) {
+			rules, err := compileRoutingRules(text, "", ipPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			r := &ruleRouter{rules: rules, dns: []netip.Addr{netip.MustParseAddr("1.1.1.1")}, directDNS: []netip.Addr{netip.MustParseAddr("1.1.1.1")}, cache: map[resolutionKey]resolutionEntry{{routeWarp, host, 4}: {checked, time.Now().Add(time.Minute)}}}
+			wantAction := routeWarp
+			if strings.Contains(text, "MATCH,DIRECT") || strings.Contains(text, "DOMAIN,candidate.test,DIRECT") {
+				wantAction = routeDirect
+			}
+			fake, err := allocateFake(host, false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			target, err := newRouteTarget(fake.String(), 443)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got, addr, err := r.decide(context.Background(), target); err != nil || got != wantAction || addr != checked {
+				t.Fatalf("route=%v address=%v err=%v", got, addr, err)
+			}
+			var dialed int
+			checkDial := func(action ruleAction, address string) (net.Conn, error) {
+				if action != wantAction || address != netip.AddrPortFrom(checked, 443).String() {
+					t.Fatalf("policy-checked address replaced: route=%v addr=%s", action, address)
+				}
+				dialed++
+				a, b := net.Pipe()
+				_ = b.Close()
+				return a, nil
+			}
+			r.directDial = func(_ context.Context, _ string, addr string) (net.Conn, error) { return checkDial(routeDirect, addr) }
+			r.warpDial = func(_ context.Context, addr string) (net.Conn, error) { return checkDial(routeWarp, addr) }
+			c, err := r.DialTCP(context.Background(), "tcp", netip.AddrPortFrom(fake, 443).String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			_ = c.Close()
+			if wantAction == routeDirect {
+				c, reply, err := r.DialUDP(context.Background(), fake.String(), 443)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_ = c.Close()
+				if reply.Addr() != fake || dialed != 2 {
+					t.Fatalf("UDP did not preserve synthetic address or dial: %v %d", reply, dialed)
+				}
+			} else if dialed != 1 {
+				t.Fatal(dialed)
+			}
+			// A domain rule before every resolving IP rule is still free
+			// to use its own selected DNS route.
+			r.rules, err = compileRoutingRules("DOMAIN,candidate.test,DIRECT\nGEOIP,US,WARP\nMATCH,WARP", "", ipPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if action, addr, err := r.decide(context.Background(), target); err != nil || action != routeDirect || addr.IsValid() {
+				t.Fatalf("early domain rule used stale IP: %v %v %v", action, addr, err)
+			}
+		})
 	}
 }

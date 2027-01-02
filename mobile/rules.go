@@ -353,17 +353,19 @@ func newRouteTarget(host string, port uint16) (routeTarget, error) {
 
 // IP rules over a DNS name resolve through WARP first unless no-resolve is
 // specified. If a CIDR matches, the exact matching address is retained. A failed required lookup
-// cannot safely fall through to a less restrictive route.
+// cannot safely fall through to a less restrictive route. Once an IP was evaluated,
+// retain it even if a later rule selects the egress; re-resolving on a different
+// DNS route could bypass an earlier IP-based policy.
 func (r *ruleRouter) decide(ctx context.Context, t routeTarget) (ruleAction, netip.Addr, error) {
 	lookupDone := false
 	candidate := t.ip
 	for _, rule := range r.rules {
 		switch rule.kind {
 		case "MATCH":
-			return rule.action, t.ip, nil
+			return rule.action, candidate, nil
 		case "DOMAIN", "DOMAIN-SUFFIX", "GEOSITE":
 			if t.host != "" && domainMatches(rule, t.host) {
-				return rule.action, t.ip, nil
+				return rule.action, candidate, nil
 			}
 		case "IP-CIDR", "IP-CIDR6", "GEOIP":
 			if !candidate.IsValid() && t.host != "" && !lookupDone && !rule.noResolve {
@@ -384,7 +386,7 @@ func (r *ruleRouter) decide(ctx context.Context, t routeTarget) (ruleAction, net
 			}
 		}
 	}
-	return routeWarp, t.ip, nil
+	return routeWarp, candidate, nil
 }
 
 // Non-address DNS queries cannot determine the final IP rule without
