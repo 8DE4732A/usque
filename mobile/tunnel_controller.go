@@ -42,6 +42,7 @@ type TunnelController struct {
 	reconnects, tx, rx, handshakeMS atomic.Int64
 	networkUnavailable              atomic.Bool
 	startTime                       time.Time
+	rules                           *ruleRouter
 }
 
 func NewTunnelController() *TunnelController {
@@ -73,8 +74,22 @@ func (c *TunnelController) GetSocksReady() bool {
 }
 
 func (c *TunnelController) GetStatsJson() string {
-	b, _ := json.Marshal(map[string]int64{"txBytes": c.tx.Load(), "rxBytes": c.rx.Load(),
-		"reconnects": c.reconnects.Load(), "handshakeMs": c.handshakeMS.Load()})
+	stats := map[string]int64{"txBytes": c.tx.Load(), "rxBytes": c.rx.Load(), "reconnects": c.reconnects.Load(), "handshakeMs": c.handshakeMS.Load()}
+	c.mu.Lock()
+	r := c.rules
+	c.mu.Unlock()
+	if r != nil {
+		stats["directFlows"] = r.direct.Load()
+		stats["warpFlows"] = r.warp.Load()
+		dnsFailed, connectFailed, udpUnsupported := r.failedDNS.Load(), r.failedConnect.Load(), r.unsupportedUDP.Load()
+		stats["failedFlows"] = dnsFailed + connectFailed + udpUnsupported
+		stats["failedDNS"] = dnsFailed
+		stats["failedConnect"] = connectFailed
+		stats["unsupportedUDP"] = udpUnsupported
+		stats["fakePoolExhausted"] = r.poolExhausted.Load()
+		stats["dnsQueries"] = r.dnsCount.Load()
+	}
+	b, _ := json.Marshal(stats)
 	return string(b)
 }
 
@@ -179,6 +194,14 @@ func (c *TunnelController) NotifyNetworkChanged() {
 	if c.ctx.Err() != nil {
 		return
 	}
+	c.mu.Lock()
+	router := c.rules
+	c.mu.Unlock()
+	if router != nil {
+		router.cacheMu.Lock()
+		clear(router.cache)
+		router.cacheMu.Unlock()
+	}
 	select {
 	case c.reconnect <- struct{}{}:
 	default:
@@ -221,7 +244,26 @@ func prepareConnection(configJson, sni string, useHTTP2, useIPv6 bool) (config.C
 
 // StartSocksAsync returns after resources are allocated, not after MASQUE connects.
 // GetSocksReady reports the actual listener; GetStatus reports transport state.
-func (c *TunnelController) StartSocksAsync(configJson, listenAddr, dnsAddrs, sni string, mtu int, useIPv6, useHTTP2 bool, protector SocketProtector) (err error) {
+func (c *TunnelController) StartSocksAsync(configJson, listenAddr, dnsAddrs, sni string, mtu int, useIPv6, useHTTP2 bool, protector SocketProtector) error {
+	return c.startSocksAsync(configJson, listenAddr, dnsAddrs, sni, mtu, useIPv6, useHTTP2, protector, nil, "", "")
+}
+
+// StartSocksRules enables the optional rule-aware local proxy. The same
+// controller must be supplied to Tun2SocksController.StartFullRules for DNS.
+func (c *TunnelController) StartSocksRules(configJson, listenAddr, dnsAddrs, sni string, mtu int, useIPv6, useHTTP2 bool, protector SocketProtector, ruleText, upstream, directDNSAddrs string) error {
+	return c.StartSocksGeoRules(configJson, listenAddr, dnsAddrs, sni, mtu, useIPv6, useHTTP2, protector, ruleText, upstream, directDNSAddrs, "", "")
+}
+
+// StartSocksGeoRules loads only selected database groups before allocating a tunnel.
+func (c *TunnelController) StartSocksGeoRules(configJson, listenAddr, dnsAddrs, sni string, mtu int, useIPv6, useHTTP2 bool, protector SocketProtector, ruleText, upstream, directDNSAddrs, sitePath, ipPath string) error {
+	rules, err := compileRoutingRules(ruleText, sitePath, ipPath)
+	if err != nil {
+		return err
+	}
+	return c.startSocksAsync(configJson, listenAddr, dnsAddrs, sni, mtu, useIPv6, useHTTP2, protector, &rules, upstream, directDNSAddrs)
+}
+
+func (c *TunnelController) startSocksAsync(configJson, listenAddr, dnsAddrs, sni string, mtu int, useIPv6, useHTTP2 bool, protector SocketProtector, rules *[]routingRule, upstream, directDNSAddrs string) (err error) {
 	if err = c.begin(); err != nil {
 		return err
 	}
@@ -262,7 +304,28 @@ func (c *TunnelController) StartSocksAsync(configJson, listenAddr, dnsAddrs, sni
 	if listenAddr == "" {
 		listenAddr = "127.0.0.1:1080"
 	}
-	server, err := internal.NewSOCKS5Server(internal.SOCKS5Config{Addr: listenAddr, Resolver: resolver, TunNet: tunNet, TunUDPAddrs: addresses, UDPTimeout: 60 * time.Second})
+	socksCfg := internal.SOCKS5Config{Addr: listenAddr, Resolver: resolver, TunNet: tunNet, TunUDPAddrs: addresses, UDPTimeout: 60 * time.Second}
+	if rules != nil {
+		directDNS := dnsList
+		if directDNSAddrs != "" {
+			directDNS, err = parseDNSAddrs(directDNSAddrs)
+			if err != nil || len(directDNS) == 0 {
+				closeDev()
+				return errors.New("invalid direct DNS addresses")
+			}
+		}
+		router, e := newRuleRouterFromRules(*rules, protector, dnsList, directDNS, addresses, tunNet, upstream)
+		if e != nil {
+			closeDev()
+			return e
+		}
+		socksCfg.DialTCP = router.DialTCP
+		socksCfg.DialRoutedUDP = router.DialUDP
+		c.mu.Lock()
+		c.rules = router
+		c.mu.Unlock()
+	}
+	server, err := internal.NewSOCKS5Server(socksCfg)
 	if err != nil {
 		closeDev()
 		return err

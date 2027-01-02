@@ -24,6 +24,9 @@ type SOCKS5Config struct {
 	// TunUDPAddrs are the actual addresses assigned to TunNet, not wildcards.
 	TunUDPAddrs []netip.Addr
 	DialTCP     func(ctx context.Context, network, address string) (net.Conn, error)
+	// DialRoutedUDP opens a connected UDP flow for the original target and
+	// returns the address to use in SOCKS replies (possibly a fake IP).
+	DialRoutedUDP func(ctx context.Context, host string, port uint16) (net.Conn, netip.AddrPort, error)
 	// ListenUDP opens an upstream UDP socket for network "udp4" or "udp6". Defaults to TunNet.
 	ListenUDP  func(ctx context.Context, network string) (net.PacketConn, error)
 	TCPOnly    bool
@@ -54,10 +57,10 @@ func NewSOCKS5Server(cfg SOCKS5Config) (*SOCKS5Server, error) {
 	if cfg.DialTCP == nil && cfg.Resolver == nil {
 		return nil, errors.New("socks5: Resolver is required")
 	}
-	if (cfg.DialTCP == nil || (!cfg.TCPOnly && cfg.ListenUDP == nil)) && cfg.TunNet == nil {
+	if (cfg.DialTCP == nil || (!cfg.TCPOnly && cfg.ListenUDP == nil && cfg.DialRoutedUDP == nil)) && cfg.TunNet == nil {
 		return nil, errors.New("socks5: TunNet is required")
 	}
-	if !cfg.TCPOnly && cfg.ListenUDP == nil {
+	if !cfg.TCPOnly && cfg.ListenUDP == nil && cfg.DialRoutedUDP == nil {
 		if len(cfg.TunUDPAddrs) == 0 {
 			return nil, errors.New("socks5: actual tunnel UDP bind addresses are required")
 		}
