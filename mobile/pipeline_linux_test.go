@@ -13,7 +13,7 @@ func TestBridgeIdleStopClosesFd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unix.Close(fds[1])
+	defer func() { _ = unix.Close(fds[1]) }()
 	bridge := NewTun2SocksController()
 	if err := bridge.StartFull(fds[0], "100.96.0.6", "fd00::6", "1.1.1.1", "127.0.0.1:1080", "", 1280); err != nil {
 		t.Fatal(err)
@@ -39,7 +39,7 @@ func TestBridgeValidationOwnsFd(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer unix.Close(fds[1])
+	defer func() { _ = unix.Close(fds[1]) }()
 	bridge := NewTun2SocksController()
 	if err := bridge.StartFull(fds[0], "invalid", "", "", "127.0.0.1:1080", "", 1280); err == nil {
 		t.Fatal("invalid config accepted")

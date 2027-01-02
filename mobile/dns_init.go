@@ -20,7 +20,7 @@ func init() {
 		// prefix. The actual exchange honors the requested UDP/TCP network.
 		client, worker := net.Pipe()
 		go func() {
-			defer worker.Close()
+			defer func() { _ = worker.Close() }()
 			stop := context.AfterFunc(ctx, func() { _ = worker.Close() })
 			defer stop()
 			var size [2]byte
@@ -105,7 +105,7 @@ func exchangeDNS(ctx context.Context, network, server string, query []byte) ([]b
 	if err != nil {
 		return nil, err
 	}
-	defer conn.Close()
+	defer func() { _ = conn.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })
 	defer stop()
 	if d, ok := ctx.Deadline(); ok {

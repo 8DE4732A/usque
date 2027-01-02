@@ -355,7 +355,7 @@ func handleUDPRequest(ctx context.Context, r *udp.ForwarderRequest, firstHop, up
 	}
 	defer ep.Close()
 	udpConn := gonet.NewUDPConn(&wq, ep)
-	defer udpConn.Close()
+	defer func() { _ = udpConn.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = udpConn.Close() })
 	defer stop()
 	if upstreamSocks5 != "" {
@@ -455,8 +455,8 @@ func relayUDPFlow(ctx context.Context, local net.Conn, firstHop string, dst neti
 	if err != nil {
 		return
 	}
-	defer ctrl.Close()
-	defer uc.Close()
+	defer func() { _ = ctrl.Close() }()
+	defer func() { _ = uc.Close() }()
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { _ = ctrl.Close(); _ = uc.Close(); _ = local.Close() })
@@ -776,7 +776,7 @@ func buildHostConnectReq(hostport string) ([]byte, error) {
 		return nil, errors.New("invalid upstream proxy address")
 	}
 	for _, r := range host {
-		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || r == '.' || r == '-') {
+		if (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '.' && r != '-' {
 			return nil, errors.New("invalid upstream proxy host")
 		}
 	}

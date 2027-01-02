@@ -2,6 +2,7 @@ package mobile
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
@@ -36,7 +37,7 @@ func TestUDPFlowReusesAssociation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer echo.Close()
+	defer func() { _ = echo.Close() }()
 	ports := make(chan int, 3)
 	go func() {
 		b := make([]byte, 1024)
@@ -73,7 +74,10 @@ func TestUDPFlowReusesAssociation(t *testing.T) {
 	defer func() {
 		_ = server.Close()
 		select {
-		case <-done:
+		case err := <-done:
+			if err != nil && !errors.Is(err, net.ErrClosed) {
+				t.Errorf("unexpected SOCKS stop error: %v", err)
+			}
 		case <-time.After(5 * time.Second):
 			t.Error("SOCKS did not stop")
 		}
@@ -88,8 +92,8 @@ func TestUDPFlowReusesAssociation(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	a, b := net.Pipe()
-	defer a.Close()
-	defer b.Close()
+	defer func() { _ = a.Close() }()
+	defer func() { _ = b.Close() }()
 	relayDone := make(chan struct{})
 	dst := netip.MustParseAddrPort(echo.LocalAddr().String())
 	go func() { defer close(relayDone); relayUDPFlow(ctx, b, addr, dst) }()
@@ -104,7 +108,8 @@ func TestUDPFlowReusesAssociation(t *testing.T) {
 		}
 	}
 	first := <-ports
-	if <-ports != first || <-ports != first {
+	second, third := <-ports, <-ports
+	if second != first || third != first {
 		t.Fatal("association source port changed")
 	}
 	cancel()
@@ -120,12 +125,12 @@ func TestBootstrapDNSSelectsResponseNotSocket(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer slow.Close()
+	defer func() { _ = slow.Close() }()
 	fast, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer fast.Close()
+	defer func() { _ = fast.Close() }()
 	go func() {
 		buf := make([]byte, 512)
 		n, peer, e := fast.ReadFromUDP(buf)

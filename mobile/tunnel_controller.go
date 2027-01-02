@@ -298,7 +298,9 @@ func (c *TunnelController) StartSocksAsync(configJson, listenAddr, dnsAddrs, sni
 		_ = server.Close()
 		closeDev()
 		if !serverFinished {
-			<-serverDone
+			if stopErr := <-serverDone; result == nil && !intentional {
+				result = stopErr
+			}
 		}
 		if !tunnelFinished {
 			<-tunnelDone

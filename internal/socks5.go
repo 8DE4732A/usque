@@ -9,7 +9,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/txthinking/runnergroup"
 	"github.com/txthinking/socks5"
 	"golang.zx2c4.com/wireguard/tun/netstack"
 )
@@ -110,10 +109,15 @@ func (s *SOCKS5Server) Ready() <-chan struct{} { return s.ready }
 
 func (s *SOCKS5Server) Start() error {
 	defer func() { _ = s.Close(); s.clientWG.Wait() }()
-	return s.listenAndServe()
+	err := s.listenAndServe()
+	if s.ctx.Err() != nil && errors.Is(err, net.ErrClosed) {
+		return nil
+	}
+	return err
 }
 
-// listenAndServe mirrors socks5.Server.ListenAndServe with the UDP relay from socks5_udp.go.
+// Bind every listener before readiness, then retire both as a unit on any error.
+// Avoid runnergroup's unconditional three-second shutdown delay.
 func (s *SOCKS5Server) listenAndServe() error {
 	srv := s.server
 	addr, err := net.ResolveTCPAddr("tcp", srv.Addr)
@@ -128,87 +132,88 @@ func (s *SOCKS5Server) listenAndServe() error {
 	if s.closed {
 		s.lnMu.Unlock()
 		_ = l.Close()
-		return net.ErrClosed
+		return nil
 	}
 	s.tcp = l
 	s.lnMu.Unlock()
-	srv.RunnerGroup.Add(&runnergroup.Runner{
-		Start: func() error {
-			for {
-				c, err := l.AcceptTCP()
-				if err != nil {
-					return err
-				}
-				s.lnMu.Lock()
-				if s.closed {
-					s.lnMu.Unlock()
-					_ = c.Close()
-					return net.ErrClosed
-				}
-				s.clients[c] = struct{}{}
-				s.clientWG.Add(1)
-				s.lnMu.Unlock()
-				go func(c *net.TCPConn) {
-					defer func() {
-						_ = c.Close()
-						s.lnMu.Lock()
-						delete(s.clients, c)
-						s.lnMu.Unlock()
-						s.clientWG.Done()
-					}()
-					_ = c.SetDeadline(time.Now().Add(10 * time.Second))
-					if err := srv.Negotiate(c); err != nil {
-						logSOCKSError("negotiation", c.RemoteAddr(), err)
-						return
-					}
-					r, err := srv.GetRequest(c)
-					if err != nil {
-						logSOCKSError("request parsing", c.RemoteAddr(), err)
-						return
-					}
-					_ = c.SetDeadline(time.Time{})
-					if err := s.TCPHandle(srv, c, r); err != nil {
-						log.Printf("SOCKS TCP handle from %s failed: %v", c.RemoteAddr(), err)
-					}
-				}(c)
-			}
-		},
-		Stop: func() error {
-			return l.Close()
-		},
-	})
 	if s.cfg.TCPOnly {
 		close(s.ready)
-		return srv.RunnerGroup.Wait()
+		return s.acceptTCP(l)
 	}
-
-	addr1, err := net.ResolveUDPAddr("udp", srv.Addr)
+	udpAddr, err := net.ResolveUDPAddr("udp", l.Addr().String())
 	if err != nil {
-		_ = l.Close()
 		return err
 	}
-	srv.UDPConn, err = net.ListenUDP("udp", addr1)
+	uc, err := net.ListenUDP("udp", udpAddr)
 	if err != nil {
-		_ = l.Close()
 		return err
 	}
 	s.lnMu.Lock()
 	if s.closed {
 		s.lnMu.Unlock()
-		_ = srv.UDPConn.Close()
-		_ = l.Close()
-		return net.ErrClosed
+		_ = uc.Close()
+		return nil
 	}
-	s.udpConn = srv.UDPConn
+	s.udpConn = uc
+	srv.UDPConn = uc
 	s.lnMu.Unlock()
-	srv.RunnerGroup.Add(&runnergroup.Runner{
-		Start: func() error { return s.serveUDP(srv.UDPConn) },
-		Stop: func() error {
-			return srv.UDPConn.Close()
-		},
-	})
 	close(s.ready)
-	return srv.RunnerGroup.Wait()
+	errs := make(chan error, 2)
+	go func() { errs <- s.acceptTCP(l) }()
+	go func() { errs <- s.serveUDP(uc) }()
+	err = <-errs
+	intentional := s.ctx.Err() != nil
+	_ = s.Close()
+	other := <-errs
+	if intentional {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return other
+}
+
+func (s *SOCKS5Server) acceptTCP(l *net.TCPListener) error {
+	srv := s.server
+	for {
+		c, err := l.AcceptTCP()
+		if err != nil {
+			return err
+		}
+		s.lnMu.Lock()
+		if s.closed {
+			s.lnMu.Unlock()
+			_ = c.Close()
+			return net.ErrClosed
+		}
+		s.clients[c] = struct{}{}
+		s.clientWG.Add(1)
+		s.lnMu.Unlock()
+		go func(c *net.TCPConn) {
+			defer func() {
+				_ = c.Close()
+				s.lnMu.Lock()
+				delete(s.clients, c)
+				s.lnMu.Unlock()
+				s.clientWG.Done()
+			}()
+			_ = c.SetDeadline(time.Now().Add(10 * time.Second))
+			if err := srv.Negotiate(c); err != nil {
+				logSOCKSError("negotiation", c.RemoteAddr(), err)
+				return
+			}
+			r, err := srv.GetRequest(c)
+			if err != nil {
+				logSOCKSError("request parsing", c.RemoteAddr(), err)
+				return
+			}
+			_ = c.SetDeadline(time.Time{})
+			if err := s.TCPHandle(srv, c, r); err != nil && s.ctx.Err() == nil {
+				log.Printf("SOCKS TCP handle failed: %v", err)
+			}
+		}(c)
+	}
 }
 
 func logSOCKSError(stage string, addr net.Addr, err error) {
