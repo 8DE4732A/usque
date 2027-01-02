@@ -89,6 +89,22 @@ func udpPacket(src, dst netip.Addr, sourcePort, destPort uint16, p []byte) []byt
 	return append(ip, u...)
 }
 
+// Go's asynchronous preemption can interrupt poll(2); retry against
+// the original deadline so a signal is not mistaken for lost VPN traffic.
+func pollTestPacket(fd int) (int, error) {
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		left := time.Until(deadline)
+		if left <= 0 {
+			return 0, nil
+		}
+		n, err := unix.Poll([]unix.PollFd{{Fd: int32(fd), Events: unix.POLLIN}}, max(1, int(left.Milliseconds())))
+		if err != unix.EINTR {
+			return n, err
+		}
+	}
+}
+
 func TestDNSThroughTUNAndSOCKS(t *testing.T) {
 	echo, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -168,7 +184,7 @@ func TestDNSThroughTUNAndSOCKS(t *testing.T) {
 				if _, err := unix.Write(fds[1], packet); err != nil {
 					t.Fatal(err)
 				}
-				ready, err := unix.Poll([]unix.PollFd{{Fd: int32(fds[1]), Events: unix.POLLIN}}, 3000)
+				ready, err := pollTestPacket(fds[1])
 				if err != nil || ready == 0 {
 					t.Fatalf("no DNS reply; bridge stats: %s error: %q (%v)", bridge.GetStatsJson(), bridge.GetError(), err)
 				}
@@ -296,7 +312,7 @@ func TestDNSThroughBothNetstacks(t *testing.T) {
 				if _, err := unix.Write(fds[1], packet); err != nil {
 					t.Fatal(err)
 				}
-				ready, err := unix.Poll([]unix.PollFd{{Fd: int32(fds[1]), Events: unix.POLLIN}}, 3000)
+				ready, err := pollTestPacket(fds[1])
 				if err != nil || ready == 0 {
 					t.Fatalf("no DNS reply; bridge stats: %s error: %q (%v)", bridge.GetStatsJson(), bridge.GetError(), err)
 				}

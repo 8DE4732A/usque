@@ -246,13 +246,19 @@ func (c *TunnelController) StartSocksAsync(configJson, listenAddr, dnsAddrs, sni
 // StartSocksRules enables the optional rule-aware local proxy. The same
 // controller must be supplied to Tun2SocksController.StartFullRules for DNS.
 func (c *TunnelController) StartSocksRules(configJson, listenAddr, dnsAddrs, sni string, mtu int, useIPv6, useHTTP2 bool, protector SocketProtector, ruleText, upstream, directDNSAddrs string) error {
-	if err := ValidateRoutingRules(ruleText); err != nil {
-		return err
-	}
-	return c.startSocksAsync(configJson, listenAddr, dnsAddrs, sni, mtu, useIPv6, useHTTP2, protector, &ruleText, upstream, directDNSAddrs)
+	return c.StartSocksGeoRules(configJson, listenAddr, dnsAddrs, sni, mtu, useIPv6, useHTTP2, protector, ruleText, upstream, directDNSAddrs, "", "")
 }
 
-func (c *TunnelController) startSocksAsync(configJson, listenAddr, dnsAddrs, sni string, mtu int, useIPv6, useHTTP2 bool, protector SocketProtector, ruleText *string, upstream, directDNSAddrs string) (err error) {
+// StartSocksGeoRules loads only selected database groups before allocating a tunnel.
+func (c *TunnelController) StartSocksGeoRules(configJson, listenAddr, dnsAddrs, sni string, mtu int, useIPv6, useHTTP2 bool, protector SocketProtector, ruleText, upstream, directDNSAddrs, sitePath, ipPath string) error {
+	rules, err := compileRoutingRules(ruleText, sitePath, ipPath)
+	if err != nil {
+		return err
+	}
+	return c.startSocksAsync(configJson, listenAddr, dnsAddrs, sni, mtu, useIPv6, useHTTP2, protector, &rules, upstream, directDNSAddrs)
+}
+
+func (c *TunnelController) startSocksAsync(configJson, listenAddr, dnsAddrs, sni string, mtu int, useIPv6, useHTTP2 bool, protector SocketProtector, rules *[]routingRule, upstream, directDNSAddrs string) (err error) {
 	if err = c.begin(); err != nil {
 		return err
 	}
@@ -294,7 +300,7 @@ func (c *TunnelController) startSocksAsync(configJson, listenAddr, dnsAddrs, sni
 		listenAddr = "127.0.0.1:1080"
 	}
 	socksCfg := internal.SOCKS5Config{Addr: listenAddr, Resolver: resolver, TunNet: tunNet, TunUDPAddrs: addresses, UDPTimeout: 60 * time.Second}
-	if ruleText != nil {
+	if rules != nil {
 		directDNS := dnsList
 		if directDNSAddrs != "" {
 			directDNS, err = parseDNSAddrs(directDNSAddrs)
@@ -303,7 +309,7 @@ func (c *TunnelController) startSocksAsync(configJson, listenAddr, dnsAddrs, sni
 				return errors.New("invalid direct DNS addresses")
 			}
 		}
-		router, e := newRuleRouter(*ruleText, protector, dnsList, directDNS, addresses, tunNet, upstream)
+		router, e := newRuleRouterFromRules(*rules, protector, dnsList, directDNS, addresses, tunNet, upstream)
 		if e != nil {
 			closeDev()
 			return e

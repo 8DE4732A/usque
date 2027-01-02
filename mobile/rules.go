@@ -32,6 +32,8 @@ type routingRule struct {
 	prefix       netip.Prefix
 	noResolve    bool
 	action       ruleAction
+	site         *geoDomainSet
+	geoIP        *geoIPSet
 }
 
 const maxRules = 4096
@@ -87,6 +89,10 @@ func parseRoutingRules(text string) ([]routingRule, error) {
 		for j := range parts {
 			parts[j] = strings.TrimSpace(parts[j])
 		}
+		// Also accept geosite:cn,DIRECT and geoip:us,WARP.
+		if k, v, ok := strings.Cut(parts[0], ":"); ok && (strings.EqualFold(k, "geosite") || strings.EqualFold(k, "geoip")) {
+			parts = append([]string{k, v}, parts[1:]...)
+		}
 		r := routingRule{kind: strings.ToUpper(parts[0])}
 		var action string
 		switch r.kind {
@@ -105,6 +111,22 @@ func parseRoutingRules(text string) ([]routingRule, error) {
 				return fail("invalid domain (use ASCII/punycode)")
 			}
 			action = parts[2]
+		case "GEOSITE", "GEOIP":
+			if len(parts) < 3 || len(parts) > 4 || (r.kind == "GEOSITE" && len(parts) != 3) {
+				return fail("expected GEOSITE,group,target or GEOIP,group,target[,no-resolve]")
+			}
+			r.domain = strings.ToLower(strings.TrimSpace(parts[1]))
+			code, attr, hasAttr := strings.Cut(r.domain, "@")
+			if !validGeoCode(code) || (hasAttr && (r.kind != "GEOSITE" || !validGeoCode(attr) || strings.Contains(attr, "@"))) {
+				return fail("invalid geodata group or attribute")
+			}
+			action = parts[2]
+			if len(parts) == 4 {
+				if !strings.EqualFold(parts[3], "no-resolve") {
+					return fail("unsupported GEOIP option")
+				}
+				r.noResolve = true
+			}
 		case "IP-CIDR", "IP-CIDR6":
 			if len(parts) != 3 && len(parts) != 4 {
 				return fail("expected CIDR,target[,no-resolve]")
@@ -138,9 +160,9 @@ func parseRoutingRules(text string) ([]routingRule, error) {
 }
 
 // ValidateRoutingRules lets Android validate a rule list without starting a VPN.
-func ValidateRoutingRules(text string) error { _, err := parseRoutingRules(text); return err }
+func ValidateRoutingRules(text string) error { _, err := compileRoutingRules(text, "", ""); return err }
 func domainMatches(r routingRule, host string) bool {
-	return r.kind == "DOMAIN" && host == r.domain || r.kind == "DOMAIN-SUFFIX" && (host == r.domain || strings.HasSuffix(host, "."+r.domain))
+	return r.kind == "GEOSITE" && r.site.matches(host) || r.kind == "DOMAIN" && host == r.domain || r.kind == "DOMAIN-SUFFIX" && (host == r.domain || strings.HasSuffix(host, "."+r.domain))
 }
 func isFakeAddress(a netip.Addr) bool { return fakeV4.Contains(a.Unmap()) || fakeV6.Contains(a) }
 func fakeID(a netip.Addr) (uint32, bool) {
@@ -228,10 +250,13 @@ type resolutionEntry struct {
 }
 
 func newRuleRouter(text string, protector SocketProtector, dns, directDNS, local []netip.Addr, tun *netstack.Net, upstream string) (*ruleRouter, error) {
-	rules, err := parseRoutingRules(text)
+	rules, err := compileRoutingRules(text, "", "")
 	if err != nil {
 		return nil, err
 	}
+	return newRuleRouterFromRules(rules, protector, dns, directDNS, local, tun, upstream)
+}
+func newRuleRouterFromRules(rules []routingRule, protector SocketProtector, dns, directDNS, local []netip.Addr, tun *netstack.Net, upstream string) (*ruleRouter, error) {
 	if protector == nil {
 		return nil, errors.New("rule mode requires Android socket protection")
 	}
@@ -330,11 +355,11 @@ func (r *ruleRouter) decide(ctx context.Context, t routeTarget) (ruleAction, net
 		switch rule.kind {
 		case "MATCH":
 			return rule.action, t.ip
-		case "DOMAIN", "DOMAIN-SUFFIX":
+		case "DOMAIN", "DOMAIN-SUFFIX", "GEOSITE":
 			if t.host != "" && domainMatches(rule, t.host) {
 				return rule.action, t.ip
 			}
-		case "IP-CIDR", "IP-CIDR6":
+		case "IP-CIDR", "IP-CIDR6", "GEOIP":
 			if !candidate.IsValid() && t.host != "" && !lookupDone && !rule.noResolve {
 				lookupDone = true
 				candidate, _ = r.resolve(ctx, routeWarp, t.host, t.family)
@@ -342,7 +367,7 @@ func (r *ruleRouter) decide(ctx context.Context, t routeTarget) (ruleAction, net
 			if t.host != "" && rule.noResolve {
 				continue
 			}
-			if candidate.IsValid() && rule.prefix.Contains(candidate) {
+			if candidate.IsValid() && (rule.prefix.Contains(candidate) || rule.geoIP.matches(candidate)) {
 				return rule.action, candidate
 			}
 		}

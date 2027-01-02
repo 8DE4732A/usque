@@ -7,6 +7,8 @@ import (
 	"encoding/binary"
 	"net"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -21,6 +23,10 @@ import (
 // route. WARP's peer is simulated using the real second netstack, not a
 // network-dial mock, so address family/UDP binding errors are observable.
 func TestRuleModeFakeDNSAndUDPEgress(t *testing.T) {
+	t.Run("domain", func(t *testing.T) { testRuleModeFakeDNSAndUDPEgress(t, false) })
+	t.Run("geosite-geoip", func(t *testing.T) { testRuleModeFakeDNSAndUDPEgress(t, true) })
+}
+func testRuleModeFakeDNSAndUDPEgress(t *testing.T, geo bool) {
 	locals := []netip.Addr{netip.MustParseAddr("100.96.0.6"), netip.MustParseAddr("fd00::6")}
 	inner, netw, err := netstack.CreateNetTUN(locals, []netip.Addr{netip.MustParseAddr("1.1.1.1")}, 1280)
 	if err != nil {
@@ -90,7 +96,24 @@ func TestRuleModeFakeDNSAndUDPEgress(t *testing.T) {
 	}()
 	port := uint16(echo.LocalAddr().(*net.UDPAddr).Port)
 	protector := &mockProtector{allow: true}
-	router, err := newRuleRouter("DOMAIN-SUFFIX,direct.test,DIRECT\nMATCH,WARP", protector, []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil, locals, netw, "")
+	text := "DOMAIN-SUFFIX,direct.test,DIRECT\nMATCH,WARP"
+	var sitePath, ipPath string
+	if geo {
+		dir := t.TempDir()
+		sitePath, ipPath = filepath.Join(dir, "geosite.dat"), filepath.Join(dir, "geoip.dat")
+		if err := os.WriteFile(sitePath, geoTestGroup("DIRECT", geoDomain(2, "direct.test", "")), 0600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(ipPath, geoTestGroup("WARP", geoCIDR("203.0.113.0/24"), geoCIDR("2001:db8::/32")), 0600); err != nil {
+			t.Fatal(err)
+		}
+		text = "GEOSITE,DIRECT,DIRECT\nGEOIP,WARP,WARP\nMATCH,DIRECT"
+	}
+	rules, err := compileRoutingRules(text, sitePath, ipPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	router, err := newRuleRouterFromRules(rules, protector, []netip.Addr{netip.MustParseAddr("1.1.1.1")}, nil, locals, netw, "")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -147,7 +170,7 @@ func TestRuleModeFakeDNSAndUDPEgress(t *testing.T) {
 		if _, err := unix.Write(fds[1], udpPacket(src, dst, sport, dport, p)); err != nil {
 			t.Fatal(err)
 		}
-		ready, err := unix.Poll([]unix.PollFd{{Fd: int32(fds[1]), Events: unix.POLLIN}}, 3000)
+		ready, err := pollTestPacket(fds[1])
 		if err != nil || ready == 0 {
 			t.Fatalf("no reply (%v): core %s bridge %s", err, core.GetStatsJson(), bridge.GetStatsJson())
 		}
