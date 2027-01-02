@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"time"
@@ -149,12 +150,6 @@ func NewWaterAdapter(iface *water.Interface) TunnelDevice {
 	return &WaterAdapter{iface: iface}
 }
 
-// pumpShutdownGrace bounds how long the supervisor waits for both forwarding
-// pumps to exit after an error before spawning a fresh pair. A device-side
-// pump may still be parked in a blocking TUN read during this window; the
-// readMu serializes any overlap with the next cycle's device reader.
-const pumpShutdownGrace = 2 * time.Second
-
 // CONNECT-IP context ID 0 is encoded as a one-byte QUIC varint. Reserving this
 // byte before packets lets connect-ip-go send outbound datagrams in place.
 const datagramContextIDHeadroom = 1
@@ -184,6 +179,12 @@ type MaintainTunnelConfig struct {
 	// after it is created. On Android this should call VpnService.protect() so
 	// the socket bypasses the TUN device and avoids a routing loop.
 	SocketProtect func(fd int) bool
+	// Optional mobile hooks. Reconnect interrupts the active transport without
+	// cancelling the lifetime of the TUN. State/Traffic callbacks must be fast.
+	Reconnect        <-chan struct{}
+	OnState          func(string)
+	OnTraffic        func(tx, rx int)
+	NetworkAvailable func() bool
 }
 
 // cloneHookEnv returns a shallow copy of src so concurrent hook invocations
@@ -196,25 +197,6 @@ func cloneHookEnv(src map[string]string) map[string]string {
 	return out
 }
 
-// sleepCtx sleeps for d or until ctx is cancelled, whichever comes first.
-// Returns ctx.Err() on cancellation and nil on normal completion.
-func sleepCtx(ctx context.Context, d time.Duration) error {
-	if d <= 0 {
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return nil
-	}
-	t := time.NewTimer(d)
-	defer t.Stop()
-	select {
-	case <-ctx.Done():
-		return ctx.Err()
-	case <-t.C:
-		return nil
-	}
-}
-
 // MaintainTunnel continuously connects to the MASQUE server, then starts two
 // forwarding goroutines: one forwarding from the device to the IP connection (and handling
 // any ICMP reply), and the other forwarding from the IP connection to the device.
@@ -223,183 +205,296 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 // Parameters:
 //   - ctx: context.Context - The context for the connection.
 //   - cfg: MaintainTunnelConfig - Tunnel maintenance runtime configuration.
+//
+// readDevice owns the only device reader for the entire supervisor lifetime.
+// A transport reconnect must never start another goroutine reading the same TUN.
+type devicePacket struct {
+	buf []byte
+	n   int
+	err error
+}
+
+func readDevice(ctx context.Context, dev TunnelDevice, pool *NetBuffer) <-chan devicePacket {
+	packets := make(chan devicePacket, 1)
+	go func() {
+		defer close(packets)
+		for ctx.Err() == nil {
+			buf := pool.Get()
+			n, err := dev.ReadPacket(buf[datagramContextIDHeadroom:])
+			p := devicePacket{buf: buf, n: n, err: err}
+			select {
+			case packets <- p:
+			case <-ctx.Done():
+				pool.Put(buf)
+				return
+			}
+			if err != nil {
+				return
+			}
+		}
+	}()
+	return packets
+}
+
+func reconnectWait(ctx context.Context, signal <-chan struct{}, d time.Duration) bool {
+	// Small jitter avoids synchronized reconnect storms across clients.
+	jitter := time.Duration(rand.Int64N(max(int64(d/4), 1)))
+	timer := time.NewTimer(d + jitter)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-signal:
+		return true
+	case <-timer.C:
+		return true
+	}
+}
+
+func nextReconnectDelay(d time.Duration) time.Duration {
+	if d >= 30*time.Second {
+		return 30 * time.Second
+	}
+	return min(2*d, 30*time.Second)
+}
+
 func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
+	state := func(s string) {
+		if cfg.OnState != nil {
+			cfg.OnState(s)
+		}
+	}
+	traffic := func(tx, rx int) {
+		if cfg.OnTraffic != nil {
+			cfg.OnTraffic(tx, rx)
+		}
+	}
 	if cfg.UseHTTP2 {
 		if _, ok := cfg.Endpoint.(*net.TCPAddr); !ok {
-			log.Fatalf("MaintainTunnel: HTTP/2 mode requires a *net.TCPAddr endpoint, got %T", cfg.Endpoint)
+			state("error:invalid HTTP/2 endpoint")
+			return
 		}
 	} else {
 		if _, ok := cfg.Endpoint.(*net.UDPAddr); !ok {
-			log.Fatalf("MaintainTunnel: HTTP/3 mode requires a *net.UDPAddr endpoint, got %T", cfg.Endpoint)
-		}
-	}
-
-	packetBufferPool := NewNetBuffer(cfg.MTU + datagramContextIDHeadroom)
-
-	for {
-		if ctx.Err() != nil {
+			state("error:invalid HTTP/3 endpoint")
 			return
 		}
-
-		if !cfg.AlwaysReconnect {
-			log.Println("Tunnel idle. Waiting for outbound activity before reconnecting...")
-			buf := packetBufferPool.Get()
-			n, err := cfg.Device.ReadPacket(buf[datagramContextIDHeadroom:])
-			if err != nil {
-				packetBufferPool.Put(buf)
-				log.Printf("Failed to read from TUN device while waiting for activity: %v", err)
-				if sleepErr := sleepCtx(ctx, cfg.ReconnectDelay); sleepErr != nil {
-					return
-				}
+	}
+	if cfg.MTU <= 0 {
+		state("error:invalid MTU")
+		return
+	}
+	pool := NewNetBuffer(cfg.MTU + datagramContextIDHeadroom)
+	readerCtx, cancelReader := context.WithCancel(ctx)
+	defer cancelReader()
+	packets := readDevice(readerCtx, cfg.Device, pool)
+	base := cfg.ReconnectDelay
+	if base <= 0 {
+		base = time.Second
+	}
+	backoff := base
+	hadConnection := false
+	for ctx.Err() == nil {
+		if cfg.NetworkAvailable != nil && !cfg.NetworkAvailable() {
+			state("reconnecting")
+			select {
+			case <-ctx.Done():
+				return
+			case <-cfg.Reconnect:
 				continue
 			}
-			packetBufferPool.Put(buf)
-			log.Printf("Detected outbound activity (%d bytes). Reconnecting...", n)
 		}
-
+		if !cfg.AlwaysReconnect {
+			select {
+			case <-ctx.Done():
+				return
+			case p, ok := <-packets:
+				if !ok {
+					return
+				}
+				pool.Put(p.buf)
+				if p.err != nil {
+					state("error:TUN read failed")
+					return
+				}
+			}
+		}
+		if hadConnection {
+			state("reconnecting")
+		} else {
+			state("connecting")
+		}
 		log.Printf("Establishing MASQUE connection to %s", cfg.Endpoint)
-		closeConn, ipConn, rsp, err := ConnectTunnel(
-			ctx,
-			cfg.TLSConfig,
+		attemptCtx, cancelAttempt := context.WithCancel(ctx)
+		changed := make(chan struct{})
+		watcherDone := make(chan struct{})
+		go func() {
+			defer close(watcherDone)
+			select {
+			case <-attemptCtx.Done():
+			case <-cfg.Reconnect:
+				close(changed)
+				cancelAttempt()
+			}
+		}()
+		closeConn, ipConn, rsp, err := ConnectTunnel(attemptCtx, cfg.TLSConfig,
 			internal.DefaultQuicConfig(cfg.KeepalivePeriod, cfg.InitialPacketSize),
-			internal.ConnectURI,
-			cfg.Endpoint,
-			cfg.UseHTTP2,
-			cfg.SocketProtect,
-		)
-		if err != nil {
-			log.Printf("Failed to connect tunnel: %v", err)
+			internal.ConnectURI, cfg.Endpoint, cfg.UseHTTP2, cfg.SocketProtect)
+		if err != nil || rsp == nil || rsp.StatusCode != 200 {
+			if err != nil {
+				log.Printf("Failed to connect tunnel: %v", err)
+			} else if rsp != nil {
+				log.Printf("Tunnel connection failed: %s", rsp.Status)
+			}
 			if ipConn != nil {
 				_ = ipConn.Close()
 			}
 			if closeConn != nil {
 				closeConn()
 			}
-			if sleepErr := sleepCtx(ctx, cfg.ReconnectDelay); sleepErr != nil {
+			// Bound retries and wake early when Android reports a new network.
+			cancelAttempt()
+			<-watcherDone
+			state("reconnecting")
+			select {
+			case <-changed:
+				continue
+			default:
+			}
+			if !reconnectWait(ctx, cfg.Reconnect, backoff) {
 				return
 			}
+			backoff = nextReconnectDelay(backoff)
 			continue
 		}
-		if rsp.StatusCode != 200 {
-			log.Printf("Tunnel connection failed: %s", rsp.Status)
-			_ = ipConn.Close()
-			if closeConn != nil {
-				closeConn()
-			}
-			if sleepErr := sleepCtx(ctx, cfg.ReconnectDelay); sleepErr != nil {
-				return
-			}
-			continue
-		}
-
+		backoff = base
+		hadConnection = true
+		state("connected")
 		log.Println("Connected to MASQUE server")
-
 		if cfg.OnConnect != "" {
 			env := cloneHookEnv(cfg.HookEnv)
 			env["USQUE_EVENT"] = "connect"
 			env["USQUE_ENDPOINT"] = cfg.Endpoint.String()
 			RunHook(cfg.OnConnect, env)
 		}
-
 		errChan := make(chan error, 2)
+		terminalDevice := make(chan struct{}, 1)
 		pumpCtx, cancelPumps := context.WithCancel(ctx)
 		var wg sync.WaitGroup
-		var readMu sync.Mutex
-
 		wg.Add(2)
-
 		go func() {
 			defer wg.Done()
 			for {
-				if pumpCtx.Err() != nil {
+				select {
+				case <-pumpCtx.Done():
 					return
-				}
-				buf := packetBufferPool.Get()
-				readMu.Lock()
-				n, err := cfg.Device.ReadPacket(buf[datagramContextIDHeadroom:])
-				readMu.Unlock()
-				if err != nil {
-					packetBufferPool.Put(buf)
-					errChan <- fmt.Errorf("failed to read from TUN device: %w", err)
-					return
-				}
-				if pumpCtx.Err() != nil {
-					packetBufferPool.Put(buf)
-					return
-				}
-				icmp, err := ipConn.WritePacketBuffer(buf, datagramContextIDHeadroom, n)
-				if err != nil {
-					packetBufferPool.Put(buf)
-					if errors.As(err, new(*connectip.CloseError)) {
-						errChan <- fmt.Errorf("connection closed while writing to IP connection: %w", err)
+				case p, ok := <-packets:
+					if !ok {
+						select {
+						case terminalDevice <- struct{}{}:
+						default:
+						}
+						errChan <- errors.New("TUN reader stopped")
 						return
 					}
-					log.Printf("Error writing to IP connection: %v, continuing...", err)
-					continue
-				}
-				packetBufferPool.Put(buf)
-
-				if len(icmp) > 0 {
-					if err := cfg.Device.WritePacket(icmp); err != nil {
-						if errors.As(err, new(*connectip.CloseError)) {
-							errChan <- fmt.Errorf("connection closed while writing ICMP to TUN device: %w", err)
+					if p.err != nil {
+						pool.Put(p.buf)
+						select {
+						case terminalDevice <- struct{}{}:
+						default:
+						}
+						errChan <- fmt.Errorf("TUN read: %w", p.err)
+						return
+					}
+					if pumpCtx.Err() != nil {
+						pool.Put(p.buf)
+						return
+					}
+					icmp, err := ipConn.WritePacketBuffer(p.buf, datagramContextIDHeadroom, p.n)
+					pool.Put(p.buf)
+					if err != nil {
+						if errors.As(err, new(*connectip.CloseError)) || cfg.UseHTTP2 {
+							errChan <- err
 							return
 						}
-						log.Printf("Error writing ICMP to TUN device: %v, continuing...", err)
+						continue
+					}
+					traffic(p.n, 0)
+					if len(icmp) > 0 {
+						if err := cfg.Device.WritePacket(icmp); err != nil {
+							select {
+							case terminalDevice <- struct{}{}:
+							default:
+							}
+							errChan <- err
+							return
+						}
 					}
 				}
 			}
 		}()
-
 		go func() {
 			defer wg.Done()
-			for {
+			for pumpCtx.Err() == nil {
 				packet, err := ipConn.ReadPacketZeroCopy()
 				if err != nil {
-					if cfg.UseHTTP2 {
-						errChan <- fmt.Errorf("connection closed while reading from IP connection: %w", err)
+					if pumpCtx.Err() != nil {
 						return
 					}
-					if errors.As(err, new(*connectip.CloseError)) {
-						errChan <- fmt.Errorf("connection closed while reading from IP connection: %w", err)
+					if cfg.UseHTTP2 || errors.As(err, new(*connectip.CloseError)) {
+						errChan <- err
 						return
 					}
-					log.Printf("Error reading from IP connection: %v, continuing...", err)
-					continue
-				}
-				if err := cfg.Device.WritePacket(packet); err != nil {
-					errChan <- fmt.Errorf("failed to write to TUN device: %w", err)
+					// Do not spin forever on a transport error.
+					errChan <- err
 					return
 				}
+				if err := cfg.Device.WritePacket(packet); err != nil {
+					select {
+					case terminalDevice <- struct{}{}:
+					default:
+					}
+					errChan <- err
+					return
+				}
+				traffic(0, len(packet))
 			}
 		}()
-
-		err = <-errChan
-		log.Printf("Tunnel connection lost: %v. Reconnecting...", err)
-
+		networkChanged := false
+		select {
+		case <-ctx.Done():
+		case <-changed:
+			networkChanged = true
+		case err := <-errChan:
+			log.Printf("Tunnel connection lost: %v", err)
+		}
+		cancelPumps()
+		cancelAttempt()
+		<-watcherDone
+		_ = ipConn.Close()
+		if closeConn != nil {
+			closeConn()
+		}
+		// The forwarding pumps no longer read the physical TUN, so joining them
+		// cannot leave another device reader behind on each reconnect.
+		wg.Wait()
 		if cfg.OnDisconnect != "" {
 			env := cloneHookEnv(cfg.HookEnv)
 			env["USQUE_EVENT"] = "disconnect"
 			env["USQUE_ENDPOINT"] = cfg.Endpoint.String()
 			RunHook(cfg.OnDisconnect, env)
 		}
-
-		cancelPumps()
-		_ = ipConn.Close()
-
-		done := make(chan struct{})
-		go func() {
-			wg.Wait()
-			close(done)
-		}()
-		select {
-		case <-done:
-		case <-time.After(pumpShutdownGrace):
-			log.Printf("Pump shutdown grace of %s expired; a stale TUN reader may still be parked (readMu will serialize next cycle)", pumpShutdownGrace)
+		if ctx.Err() != nil {
+			return
 		}
-
-		closeConn()
-		if sleepErr := sleepCtx(ctx, cfg.ReconnectDelay); sleepErr != nil {
+		select {
+		case <-terminalDevice:
+			state("error:TUN device stopped")
+			return
+		default:
+		}
+		state("reconnecting")
+		if !networkChanged && !reconnectWait(ctx, cfg.Reconnect, backoff) {
 			return
 		}
 	}

@@ -31,15 +31,21 @@ type SOCKS5Config struct {
 }
 
 // SOCKS5Server wraps txthinking/socks5 for negotiation and CONNECT; UDP ASSOCIATE is in socks5_udp.go.
-// DialTCP is a package global (last NewSOCKS5Server wins).
+// Each instance owns its dialer, accepted connections and readiness.
 type SOCKS5Server struct {
 	cfg     SOCKS5Config
 	server  *socks5.Server
 	udp     udpRegistry
 	udpConn *net.UDPConn
 
-	lnMu sync.Mutex
-	tcp  net.Listener
+	lnMu     sync.Mutex
+	tcp      net.Listener
+	closed   bool
+	ctx      context.Context
+	cancel   context.CancelFunc
+	ready    chan struct{}
+	clients  map[*net.TCPConn]struct{}
+	clientWG sync.WaitGroup
 }
 
 func NewSOCKS5Server(cfg SOCKS5Config) (*SOCKS5Server, error) {
@@ -65,11 +71,12 @@ func NewSOCKS5Server(cfg SOCKS5Config) (*SOCKS5Server, error) {
 		return nil, err
 	}
 
-	s := &SOCKS5Server{cfg: cfg, server: srv}
+	ctx, cancel := context.WithCancel(context.Background())
+	s := &SOCKS5Server{cfg: cfg, server: srv, ctx: ctx, cancel: cancel,
+		ready: make(chan struct{}), clients: make(map[*net.TCPConn]struct{})}
 	if cfg.TCPOnly {
 		srv.SupportedCommands = []byte{socks5.CmdConnect}
 	}
-	socks5.DialTCP = s.dialTCP
 	return s, nil
 }
 
@@ -84,6 +91,11 @@ var tcpRelayBufPool = sync.Pool{
 func (s *SOCKS5Server) Close() error {
 	s.lnMu.Lock()
 	defer s.lnMu.Unlock()
+	s.closed = true
+	s.cancel()
+	for c := range s.clients {
+		_ = c.Close()
+	}
 	if s.tcp != nil {
 		_ = s.tcp.Close()
 	}
@@ -93,7 +105,11 @@ func (s *SOCKS5Server) Close() error {
 	return nil
 }
 
+// Ready closes only when all configured listeners have bound.
+func (s *SOCKS5Server) Ready() <-chan struct{} { return s.ready }
+
 func (s *SOCKS5Server) Start() error {
+	defer func() { _ = s.Close(); s.clientWG.Wait() }()
 	return s.listenAndServe()
 }
 
@@ -109,6 +125,11 @@ func (s *SOCKS5Server) listenAndServe() error {
 		return err
 	}
 	s.lnMu.Lock()
+	if s.closed {
+		s.lnMu.Unlock()
+		_ = l.Close()
+		return net.ErrClosed
+	}
 	s.tcp = l
 	s.lnMu.Unlock()
 	srv.RunnerGroup.Add(&runnergroup.Runner{
@@ -118,8 +139,24 @@ func (s *SOCKS5Server) listenAndServe() error {
 				if err != nil {
 					return err
 				}
+				s.lnMu.Lock()
+				if s.closed {
+					s.lnMu.Unlock()
+					_ = c.Close()
+					return net.ErrClosed
+				}
+				s.clients[c] = struct{}{}
+				s.clientWG.Add(1)
+				s.lnMu.Unlock()
 				go func(c *net.TCPConn) {
-					defer func() { _ = c.Close() }()
+					defer func() {
+						_ = c.Close()
+						s.lnMu.Lock()
+						delete(s.clients, c)
+						s.lnMu.Unlock()
+						s.clientWG.Done()
+					}()
+					_ = c.SetDeadline(time.Now().Add(10 * time.Second))
 					if err := srv.Negotiate(c); err != nil {
 						logSOCKSError("negotiation", c.RemoteAddr(), err)
 						return
@@ -129,6 +166,7 @@ func (s *SOCKS5Server) listenAndServe() error {
 						logSOCKSError("request parsing", c.RemoteAddr(), err)
 						return
 					}
+					_ = c.SetDeadline(time.Time{})
 					if err := s.TCPHandle(srv, c, r); err != nil {
 						log.Printf("SOCKS TCP handle from %s failed: %v", c.RemoteAddr(), err)
 					}
@@ -140,6 +178,7 @@ func (s *SOCKS5Server) listenAndServe() error {
 		},
 	})
 	if s.cfg.TCPOnly {
+		close(s.ready)
 		return srv.RunnerGroup.Wait()
 	}
 
@@ -154,6 +193,12 @@ func (s *SOCKS5Server) listenAndServe() error {
 		return err
 	}
 	s.lnMu.Lock()
+	if s.closed {
+		s.lnMu.Unlock()
+		_ = srv.UDPConn.Close()
+		_ = l.Close()
+		return net.ErrClosed
+	}
 	s.udpConn = srv.UDPConn
 	s.lnMu.Unlock()
 	srv.RunnerGroup.Add(&runnergroup.Runner{
@@ -162,6 +207,7 @@ func (s *SOCKS5Server) listenAndServe() error {
 			return srv.UDPConn.Close()
 		},
 	})
+	close(s.ready)
 	return srv.RunnerGroup.Wait()
 }
 
@@ -178,12 +224,14 @@ func logSOCKSError(stage string, addr net.Addr, err error) {
 }
 
 func (s *SOCKS5Server) dialTCP(network, _, raddr string) (net.Conn, error) {
+	ctx, cancel := context.WithTimeout(s.ctx, 15*time.Second)
+	defer cancel()
 	if s.cfg.DialTCP != nil {
-		return s.cfg.DialTCP(context.Background(), network, raddr)
+		return s.cfg.DialTCP(ctx, network, raddr)
 	}
 	// Default (tunnel DNS): one netstack lookup + dial, same as the old things-go WithDial path.
 	if s.cfg.Resolver.TunNet != nil {
-		return s.cfg.TunNet.DialContext(context.Background(), network, raddr)
+		return s.cfg.TunNet.DialContext(ctx, network, raddr)
 	}
 	host, port, err := net.SplitHostPort(raddr)
 	if err != nil {
@@ -194,9 +242,9 @@ func (s *SOCKS5Server) dialTCP(network, _, raddr string) (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		return s.cfg.TunNet.DialContextTCP(context.Background(), addr)
+		return s.cfg.TunNet.DialContextTCP(ctx, addr)
 	}
-	resIP, err := s.cfg.Resolver.Resolve(context.Background(), host)
+	resIP, err := s.cfg.Resolver.Resolve(ctx, host)
 	if err != nil {
 		return nil, err
 	}
@@ -204,17 +252,19 @@ func (s *SOCKS5Server) dialTCP(network, _, raddr string) (net.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	return s.cfg.TunNet.DialContextTCP(context.Background(), addr)
+	return s.cfg.TunNet.DialContextTCP(ctx, addr)
 }
 
 func (s *SOCKS5Server) TCPHandle(srv *socks5.Server, c *net.TCPConn, r *socks5.Request) error {
 	switch r.Cmd {
 	case socks5.CmdConnect:
-		rc, err := r.Connect(c)
+		rc, err := s.connect(c, r)
 		if err != nil {
 			return err
 		}
 		defer func() { _ = rc.Close() }()
+		stop := context.AfterFunc(s.ctx, func() { _ = rc.Close() })
+		defer stop()
 		s.relayTCP(c, rc, time.Duration(srv.TCPTimeout)*time.Second)
 		return nil
 
@@ -223,6 +273,31 @@ func (s *SOCKS5Server) TCPHandle(srv *socks5.Server, c *net.TCPConn, r *socks5.R
 	}
 
 	return socks5.ErrUnsupportCmd
+}
+
+func (s *SOCKS5Server) connect(c net.Conn, r *socks5.Request) (net.Conn, error) {
+	rc, err := s.dialTCP("tcp", "", r.Address())
+	fail := func() {
+		_, _ = socks5.NewReply(socks5.RepHostUnreachable, socks5.ATYPIPv4, []byte{0, 0, 0, 0}, []byte{0, 0}).WriteTo(c)
+	}
+	if err != nil {
+		fail()
+		return nil, err
+	}
+	a, addr, port, err := socks5.ParseAddress(rc.LocalAddr().String())
+	if err != nil {
+		_ = rc.Close()
+		fail()
+		return nil, err
+	}
+	if a == socks5.ATYPDomain {
+		addr = addr[1:]
+	}
+	if _, err = socks5.NewReply(socks5.RepSuccess, a, addr, port).WriteTo(c); err != nil {
+		_ = rc.Close()
+		return nil, err
+	}
+	return rc, nil
 }
 
 type closeWriter interface {
