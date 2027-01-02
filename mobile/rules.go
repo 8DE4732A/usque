@@ -37,7 +37,11 @@ type routingRule struct {
 }
 
 const maxRules = 4096
-const maxFakeHosts = 16384
+const maxFakeHosts = 65536
+
+var errFakePoolFull = errors.New("fake IP pool is full")
+var errUnknownFake = errors.New("unknown fake IP; reconnect DNS and retry")
+
 const fakeTTL = 30
 
 var fakeV4 = netip.MustParsePrefix("198.18.0.0/15")
@@ -193,7 +197,7 @@ func allocateFake(host string, v6 bool) (netip.Addr, error) {
 	id, ok := fakeAddresses.byHost[host]
 	if !ok {
 		if len(fakeAddresses.byHost) >= maxFakeHosts {
-			return netip.Addr{}, errors.New("fake IP pool is full")
+			return netip.Addr{}, errFakePoolFull
 		}
 		// Never recycle assignments in this process; a stale application DNS cache
 		// must not cause a different domain to inherit an old virtual address.
@@ -231,7 +235,8 @@ type ruleRouter struct {
 	local     []netip.Addr
 	upstream  string
 	// Per-session counters; never export domain names or payloads.
-	direct, warp, failed, dnsCount atomic.Int64
+	direct, warp, dnsCount                                  atomic.Int64
+	failedDNS, failedConnect, unsupportedUDP, poolExhausted atomic.Int64
 	// Test seams represent the two real outbounds.
 	directDial func(context.Context, string, string) (net.Conn, error)
 	warpDial   func(context.Context, string) (net.Conn, error)
@@ -331,7 +336,7 @@ func newRouteTarget(host string, port uint16) (routeTarget, error) {
 		if isFakeAddress(ip) {
 			h, ok := fakeHost(ip)
 			if !ok {
-				return t, errors.New("unknown fake IP; reconnect DNS and retry")
+				return t, errUnknownFake
 			}
 			t.host = h
 		} else {
@@ -347,44 +352,59 @@ func newRouteTarget(host string, port uint16) (routeTarget, error) {
 }
 
 // IP rules over a DNS name resolve through WARP first unless no-resolve is
-// specified. If a CIDR matches, the exact matching address is retained.
-func (r *ruleRouter) decide(ctx context.Context, t routeTarget) (ruleAction, netip.Addr) {
+// specified. If a CIDR matches, the exact matching address is retained. A failed required lookup
+// cannot safely fall through to a less restrictive route.
+func (r *ruleRouter) decide(ctx context.Context, t routeTarget) (ruleAction, netip.Addr, error) {
 	lookupDone := false
 	candidate := t.ip
 	for _, rule := range r.rules {
 		switch rule.kind {
 		case "MATCH":
-			return rule.action, t.ip
+			return rule.action, t.ip, nil
 		case "DOMAIN", "DOMAIN-SUFFIX", "GEOSITE":
 			if t.host != "" && domainMatches(rule, t.host) {
-				return rule.action, t.ip
+				return rule.action, t.ip, nil
 			}
 		case "IP-CIDR", "IP-CIDR6", "GEOIP":
 			if !candidate.IsValid() && t.host != "" && !lookupDone && !rule.noResolve {
 				lookupDone = true
-				candidate, _ = r.resolve(ctx, routeWarp, t.host, t.family)
+				var err error
+				candidate, err = r.resolve(ctx, routeWarp, t.host, t.family)
+				if err != nil {
+					// Do not fall through to DIRECT if an earlier IP rule
+					// could require WARP but cannot be evaluated.
+					return routeWarp, netip.Addr{}, fmt.Errorf("IP rule DNS lookup failed: %w", err)
+				}
 			}
 			if t.host != "" && rule.noResolve {
 				continue
 			}
 			if candidate.IsValid() && (rule.prefix.Contains(candidate) || rule.geoIP.matches(candidate)) {
-				return rule.action, candidate
+				return rule.action, candidate, nil
 			}
 		}
 	}
-	return routeWarp, t.ip
+	return routeWarp, t.ip, nil
 }
+
+// Non-address DNS queries cannot determine the final IP rule without
+// another lookup. If an earlier resolving WARP IP rule could match, keep
+// these queries inside WARP rather than leaking names via DIRECT DNS.
 func (r *ruleRouter) dnsAction(host string) ruleAction {
 	for _, rule := range r.rules {
 		if rule.kind == "MATCH" || domainMatches(rule, host) {
 			return rule.action
+		}
+		if rule.action == routeWarp && !rule.noResolve &&
+			(rule.kind == "IP-CIDR" || rule.kind == "IP-CIDR6" || rule.kind == "GEOIP") {
+			return routeWarp
 		}
 	}
 	return routeWarp
 }
 func (r *ruleRouter) count(a ruleAction, err error) {
 	if err != nil {
-		r.failed.Add(1)
+		r.failedConnect.Add(1)
 	} else if a == routeDirect {
 		r.direct.Add(1)
 	} else {
@@ -429,40 +449,97 @@ func (r *ruleRouter) resolve(ctx context.Context, a ruleAction, host string, fam
 		if err = answer.Unpack(response); err != nil || answer.RCode != dnsmessage.RCodeSuccess {
 			continue
 		}
-		for _, rr := range answer.Answers {
-			var ip netip.Addr
-			switch v := rr.Body.(type) {
-			case *dnsmessage.AResource:
-				ip = netip.AddrFrom4(v.A)
-			case *dnsmessage.AAAAResource:
-				ip = netip.AddrFrom16(v.AAAA).Unmap()
-			}
-			if ip.IsValid() && !isFakeAddress(ip) && !ip.IsUnspecified() {
-				ttl := min(120, rr.Header.TTL)
-				if ttl > 0 {
-					r.cacheMu.Lock()
-					if len(r.cache) >= 4096 {
-						for k, v := range r.cache {
-							if time.Now().After(v.until) {
-								delete(r.cache, k)
-							}
-						}
-						if len(r.cache) >= 4096 {
-							for k := range r.cache {
-								delete(r.cache, k)
-								break
-							}
+		ip, ttl := dnsAnswerAddress(answer, host, typ)
+		if ip.IsValid() {
+			if ttl > 0 {
+				r.cacheMu.Lock()
+				if len(r.cache) >= 4096 {
+					for k, v := range r.cache {
+						if time.Now().After(v.until) {
+							delete(r.cache, k)
 						}
 					}
-					r.cache[key] = resolutionEntry{ip, time.Now().Add(time.Duration(ttl) * time.Second)}
-					r.cacheMu.Unlock()
+					if len(r.cache) >= 4096 {
+						for k := range r.cache {
+							delete(r.cache, k)
+							break
+						}
+					}
 				}
-				return ip, nil
+				r.cache[key] = resolutionEntry{ip, time.Now().Add(time.Duration(ttl) * time.Second)}
+				r.cacheMu.Unlock()
 			}
+			return ip, nil
 		}
 	}
 	return netip.Addr{}, errors.New("no real DNS address")
 }
+
+// Only the queried RR type and owners on the requested name's CNAME
+// chain may supply a routing candidate. TTL is bounded by the entire chain.
+func dnsAnswerAddress(answer dnsmessage.Message, host string, typ dnsmessage.Type) (netip.Addr, uint32) {
+	if answer.Truncated || (typ != dnsmessage.TypeA && typ != dnsmessage.TypeAAAA) {
+		return netip.Addr{}, 0
+	}
+	host = normalizedDomain(host)
+	ttl := uint32(120)
+	seen := make(map[string]bool, 8)
+	for len(seen) < 16 && !seen[host] {
+		seen[host] = true
+		var alias string
+		var aliasTTL uint32
+		var ip netip.Addr
+		var ipTTL uint32
+		for _, rr := range answer.Answers {
+			if rr.Header.Class != dnsmessage.ClassINET || normalizedDomain(rr.Header.Name.String()) != host {
+				continue
+			}
+			switch v := rr.Body.(type) {
+			case *dnsmessage.CNAMEResource:
+				if rr.Header.Type != dnsmessage.TypeCNAME {
+					continue
+				}
+				next := normalizedDomain(v.CNAME.String())
+				if !validRuleDomain(next) || (alias != "" && alias != next) {
+					return netip.Addr{}, 0
+				}
+				if alias == "" {
+					alias, aliasTTL = next, rr.Header.TTL
+				} else {
+					aliasTTL = min(aliasTTL, rr.Header.TTL)
+				}
+			case *dnsmessage.AResource:
+				if typ == dnsmessage.TypeA && rr.Header.Type == typ && !ip.IsValid() {
+					candidate := netip.AddrFrom4(v.A)
+					if !candidate.IsUnspecified() && !isFakeAddress(candidate) {
+						ip, ipTTL = candidate, rr.Header.TTL
+					}
+				}
+			case *dnsmessage.AAAAResource:
+				if typ == dnsmessage.TypeAAAA && rr.Header.Type == typ && !ip.IsValid() {
+					candidate := netip.AddrFrom16(v.AAAA)
+					if !candidate.Is4In6() && !candidate.IsUnspecified() && !isFakeAddress(candidate) {
+						ip, ipTTL = candidate, rr.Header.TTL
+					}
+				}
+			}
+		}
+		if alias != "" {
+			// An owner may not simultaneously be a CNAME and address.
+			if ip.IsValid() {
+				return netip.Addr{}, 0
+			}
+			host, ttl = alias, min(ttl, aliasTTL)
+			continue
+		}
+		if ip.IsValid() {
+			return ip, min(ttl, ipTTL)
+		}
+		break
+	}
+	return netip.Addr{}, 0
+}
+
 func (r *ruleRouter) exchangeDNS(ctx context.Context, a ruleAction, query []byte) ([]byte, error) {
 	if len(query) < 12 || len(query) > 65535 {
 		return nil, errors.New("invalid DNS query size")
@@ -541,7 +618,7 @@ func dnsTCPRoundTrip(ctx context.Context, conn net.Conn, query []byte) ([]byte, 
 
 func validDNSReply(query, response []byte) bool {
 	var q, r dnsmessage.Message
-	if q.Unpack(query) != nil || r.Unpack(response) != nil || !r.Response || r.ID != q.ID || len(q.Questions) != 1 || len(r.Questions) != 1 {
+	if q.Unpack(query) != nil || r.Unpack(response) != nil || !r.Response || r.ID != q.ID || r.OpCode != q.OpCode || len(q.Questions) != 1 || len(r.Questions) != 1 {
 		return false
 	}
 	a, b := q.Questions[0], r.Questions[0]
@@ -568,24 +645,39 @@ func dnsUDPRoundTrip(ctx context.Context, conn net.Conn, query []byte) ([]byte, 
 	return b, nil
 }
 
+func (r *ruleRouter) targetFailure(err error) {
+	if errors.Is(err, errUnknownFake) {
+		r.failedDNS.Add(1)
+	} else {
+		r.failedConnect.Add(1)
+	}
+}
+
 func (r *ruleRouter) DialTCP(ctx context.Context, network, address string) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(address)
 	if err != nil {
+		r.targetFailure(err)
 		return nil, err
 	}
 	n, err := strconv.ParseUint(port, 10, 16)
 	if err != nil {
+		r.targetFailure(err)
 		return nil, err
 	}
 	t, err := newRouteTarget(host, uint16(n))
 	if err != nil {
+		r.targetFailure(err)
 		return nil, err
 	}
-	a, ip := r.decide(ctx, t)
+	a, ip, err := r.decide(ctx, t)
+	if err != nil {
+		r.failedDNS.Add(1)
+		return nil, err
+	}
 	if !ip.IsValid() {
 		ip, err = r.resolve(ctx, a, t.host, t.family)
 		if err != nil {
-			r.count(a, err)
+			r.failedDNS.Add(1)
 			return nil, err
 		}
 	}
@@ -602,18 +694,23 @@ func (r *ruleRouter) DialTCP(ctx context.Context, network, address string) (net.
 func (r *ruleRouter) DialUDP(ctx context.Context, host string, port uint16) (net.Conn, netip.AddrPort, error) {
 	t, err := newRouteTarget(host, port)
 	if err != nil {
+		r.targetFailure(err)
 		return nil, netip.AddrPort{}, err
 	}
-	a, ip := r.decide(ctx, t)
+	a, ip, err := r.decide(ctx, t)
+	if err != nil {
+		r.failedDNS.Add(1)
+		return nil, netip.AddrPort{}, err
+	}
 	if a == routeWarp && r.upstream != "" {
 		err = errors.New("WARP two-hop general UDP unsupported")
-		r.count(a, err)
+		r.unsupportedUDP.Add(1)
 		return nil, netip.AddrPort{}, err
 	}
 	if !ip.IsValid() {
 		ip, err = r.resolve(ctx, a, t.host, t.family)
 		if err != nil {
-			r.count(a, err)
+			r.failedDNS.Add(1)
 			return nil, netip.AddrPort{}, err
 		}
 	}

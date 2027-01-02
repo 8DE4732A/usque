@@ -37,6 +37,9 @@ func (r *ruleRouter) answerDNS(ctx context.Context, query []byte, udp bool) []by
 		}
 		ip, err := allocateFake(host, question.Type == dnsmessage.TypeAAAA)
 		if err != nil {
+			if errors.Is(err, errFakePoolFull) {
+				r.poolExhausted.Add(1)
+			}
 			return dnsFailure(query, dnsmessage.RCodeServerFailure)
 		}
 		record := dnsmessage.Resource{Header: dnsmessage.ResourceHeader{Name: question.Name, Type: question.Type, Class: question.Class, TTL: fakeTTL}}
@@ -51,8 +54,9 @@ func (r *ruleRouter) answerDNS(ctx context.Context, query []byte, udp bool) []by
 			return dnsFailure(query, dnsmessage.RCodeServerFailure)
 		}
 		return b
-	case question.Type == dnsmessage.Type(64) || question.Type == dnsmessage.Type(65):
-		// SVCB/HTTPS IP hints can bypass the fake-address mapping; return NODATA
+	case question.Type == dnsmessage.Type(64) || question.Type == dnsmessage.Type(65) || question.Type == dnsmessage.Type(255):
+		// SVCB/HTTPS hints and ANY replies can expose real addresses and bypass
+		// the fake-address mapping; return NODATA
 		// and let the client ask for the standard A/AAAA records.
 		b, _ := answer.Pack()
 		return b
@@ -60,6 +64,10 @@ func (r *ruleRouter) answerDNS(ctx context.Context, query []byte, udp bool) []by
 		ctx, cancel := context.WithTimeout(ctx, 7*time.Second)
 		defer cancel()
 		b, err := r.exchangeDNS(ctx, r.dnsAction(host), query)
+		if err != nil {
+			return dnsFailure(query, dnsmessage.RCodeServerFailure)
+		}
+		b, err = filterDNSAddressRecords(b)
 		if err != nil {
 			return dnsFailure(query, dnsmessage.RCodeServerFailure)
 		}
@@ -80,6 +88,43 @@ func (r *ruleRouter) answerDNS(ctx context.Context, query []byte, udp bool) []by
 		}
 		return b
 	}
+}
+
+// Do not expose real address glue or HTTPS/SVCB hints in non-address
+// replies. Leave other records intact and invalidate the AD bit if edited.
+func filterDNSAddressRecords(raw []byte) ([]byte, error) {
+	var reply dnsmessage.Message
+	if err := reply.Unpack(raw); err != nil {
+		return nil, err
+	}
+	changed := false
+	filter := func(records []dnsmessage.Resource) []dnsmessage.Resource {
+		out := records[:0]
+		for _, rr := range records {
+			switch rr.Header.Type {
+			case dnsmessage.TypeA, dnsmessage.TypeAAAA, dnsmessage.Type(64), dnsmessage.Type(65):
+				changed = true
+			default:
+				out = append(out, rr)
+			}
+		}
+		return out
+	}
+	reply.Answers = filter(reply.Answers)
+	reply.Authorities = filter(reply.Authorities)
+	reply.Additionals = filter(reply.Additionals)
+	if !changed {
+		return raw, nil
+	}
+	reply.AuthenticData = false
+	packed, err := reply.Pack()
+	if err != nil {
+		return nil, err
+	}
+	if len(packed) > 65535 {
+		return nil, errors.New("filtered DNS response too large")
+	}
+	return packed, nil
 }
 
 func (r *ruleRouter) serveDNSStream(ctx context.Context, conn net.Conn) error {

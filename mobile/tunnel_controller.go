@@ -81,7 +81,12 @@ func (c *TunnelController) GetStatsJson() string {
 	if r != nil {
 		stats["directFlows"] = r.direct.Load()
 		stats["warpFlows"] = r.warp.Load()
-		stats["failedFlows"] = r.failed.Load()
+		dnsFailed, connectFailed, udpUnsupported := r.failedDNS.Load(), r.failedConnect.Load(), r.unsupportedUDP.Load()
+		stats["failedFlows"] = dnsFailed + connectFailed + udpUnsupported
+		stats["failedDNS"] = dnsFailed
+		stats["failedConnect"] = connectFailed
+		stats["unsupportedUDP"] = udpUnsupported
+		stats["fakePoolExhausted"] = r.poolExhausted.Load()
 		stats["dnsQueries"] = r.dnsCount.Load()
 	}
 	b, _ := json.Marshal(stats)

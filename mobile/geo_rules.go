@@ -16,6 +16,8 @@ import (
 )
 
 const maxGeoFile = 64 << 20
+const maxGeoEntries = 1000000
+const maxGeoGroups = 32
 
 type geoDomainSet struct {
 	exact, suffix map[string]struct{}
@@ -169,7 +171,10 @@ func geoGroups(path string) (map[string][]byte, error) {
 		}
 		var code string
 		if err := scanGeoProto(data, func(f int, w uint64, d []byte, _ uint64) error {
-			if f == 1 && w == 2 {
+			if f == 1 {
+				if w != 2 {
+					return errors.New("invalid geodata group name")
+				}
 				code = strings.ToLower(string(d))
 			}
 			return nil
@@ -273,7 +278,7 @@ func InspectGeoData(path, kind string) (string, error) {
 	return strings.Join(names, ", "), nil
 }
 
-func parseGeoSite(data []byte, attr string) (*geoDomainSet, error) {
+func parseGeoSite(data []byte, attr string, limit int) (*geoDomainSet, error) {
 	s := &geoDomainSet{exact: make(map[string]struct{}), suffix: make(map[string]struct{})}
 	count := 0
 	err := scanGeoProto(data, func(field int, wire uint64, entry []byte, _ uint64) error {
@@ -287,15 +292,29 @@ func parseGeoSite(data []byte, attr string) (*geoDomainSet, error) {
 		var value string
 		hasAttr := false
 		if err := scanGeoProto(entry, func(f int, w uint64, d []byte, v uint64) error {
-			switch {
-			case f == 1 && w == 0:
+			switch f {
+			case 1:
+				if w != 0 {
+					return errors.New("invalid geosite domain type")
+				}
 				typ = v
-			case f == 2 && w == 2:
+			case 2:
+				if w != 2 {
+					return errors.New("invalid geosite domain value")
+				}
 				value = string(d)
-			case f == 3 && w == 2:
+			case 3:
+				if w != 2 {
+					return errors.New("invalid geosite attribute")
+				}
 				return scanGeoProto(d, func(af int, aw uint64, ad []byte, _ uint64) error {
-					if af == 1 && aw == 2 && strings.EqualFold(string(ad), attr) {
-						hasAttr = true
+					if af == 1 {
+						if aw != 2 {
+							return errors.New("invalid geosite attribute key")
+						}
+						if strings.EqualFold(string(ad), attr) {
+							hasAttr = true
+						}
 					}
 					return nil
 				})
@@ -308,7 +327,7 @@ func parseGeoSite(data []byte, attr string) (*geoDomainSet, error) {
 			return nil
 		}
 		count++
-		if count > 500000 || len(value) == 0 || len(value) > 2048 {
+		if count > min(500000, limit) || len(value) == 0 || len(value) > 2048 {
 			return errors.New("invalid or oversized geosite group")
 		}
 		switch typ {
@@ -346,12 +365,15 @@ func parseGeoSite(data []byte, attr string) (*geoDomainSet, error) {
 	}
 	return s, nil
 }
-func parseGeoIP(data []byte) (*geoIPSet, error) {
+func parseGeoIP(data []byte, limit int) (*geoIPSet, error) {
 	s := &geoIPSet{prefixes: make(map[netip.Prefix]struct{})}
 	var b4 [33]bool
 	var b6 [129]bool
 	err := scanGeoProto(data, func(field int, wire uint64, entry []byte, value uint64) error {
-		if field == 3 && wire == 0 {
+		if field == 3 {
+			if wire != 0 || value > 1 {
+				return errors.New("invalid geoip inverse flag")
+			}
 			s.inverse = value != 0
 			return nil
 		}
@@ -364,10 +386,16 @@ func parseGeoIP(data []byte) (*geoIPSet, error) {
 		var raw []byte
 		var bits uint64
 		if err := scanGeoProto(entry, func(f int, w uint64, d []byte, v uint64) error {
-			if f == 1 && w == 2 {
+			switch f {
+			case 1:
+				if w != 2 {
+					return errors.New("invalid geoip address wire type")
+				}
 				raw = d
-			}
-			if f == 2 && w == 0 {
+			case 2:
+				if w != 0 {
+					return errors.New("invalid geoip prefix wire type")
+				}
 				bits = v
 			}
 			return nil
@@ -378,10 +406,11 @@ func parseGeoIP(data []byte) (*geoIPSet, error) {
 		if !ok || ip.Is4In6() || bits > uint64(ip.BitLen()) {
 			return errors.New("invalid geoip prefix")
 		}
-		if len(s.prefixes) >= 2000000 {
-			return errors.New("geoip group too large")
+		prefix := netip.PrefixFrom(ip, int(bits)).Masked()
+		if _, duplicate := s.prefixes[prefix]; !duplicate && len(s.prefixes) >= limit {
+			return errors.New("geoip group or total index too large")
 		}
-		s.prefixes[netip.PrefixFrom(ip, int(bits)).Masked()] = struct{}{}
+		s.prefixes[prefix] = struct{}{}
 		if ip.Is4() {
 			b4[bits] = true
 		} else {
@@ -436,7 +465,10 @@ func compileRoutingRules(text, sitePath, ipPath string) ([]routingRule, error) {
 			if data == nil {
 				return nil, fmt.Errorf("GEOSITE group %q not found in database", code)
 			}
-			r.site, err = parseGeoSite(data, attr)
+			if len(siteSets)+len(ipSets) >= maxGeoGroups {
+				return nil, errors.New("at most 32 distinct geodata groups per configuration")
+			}
+			r.site, err = parseGeoSite(data, attr, maxGeoEntries-totalEntries)
 			if err != nil {
 				return nil, fmt.Errorf("GEOSITE %s: %w", r.domain, err)
 			}
@@ -457,18 +489,18 @@ func compileRoutingRules(text, sitePath, ipPath string) ([]routingRule, error) {
 			if data == nil {
 				return nil, fmt.Errorf("GEOIP group %q not found in database", r.domain)
 			}
-			r.geoIP, err = parseGeoIP(data)
+			if len(siteSets)+len(ipSets) >= maxGeoGroups {
+				return nil, errors.New("at most 32 distinct geodata groups per configuration")
+			}
+			r.geoIP, err = parseGeoIP(data, maxGeoEntries-totalEntries)
 			if err != nil {
 				return nil, fmt.Errorf("GEOIP %s: %w", r.domain, err)
 			}
 			ipSets[r.domain] = r.geoIP
 			totalEntries += len(r.geoIP.prefixes)
 		}
-		if totalEntries > 1000000 {
+		if totalEntries > maxGeoEntries {
 			return nil, errors.New("selected geodata rules exceed one million entries")
-		}
-		if len(siteSets)+len(ipSets) > 32 {
-			return nil, errors.New("at most 32 distinct geodata groups per configuration")
 		}
 	}
 	return rules, nil

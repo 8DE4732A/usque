@@ -57,8 +57,8 @@ func TestGeoRules(t *testing.T) {
 		if e != nil {
 			t.Fatal(e)
 		}
-		got, _ := r.decide(context.Background(), target)
-		if got != want {
+		got, _, err := r.decide(context.Background(), target)
+		if err != nil || got != want {
 			t.Errorf("%s = %v want %v", host, got, want)
 		}
 	}
@@ -77,14 +77,14 @@ func TestGeoRules(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, _ := r.decide(context.Background(), target); got != routeWarp {
+	if got, _, err := r.decide(context.Background(), target); err != nil || got != routeWarp {
 		t.Fatal("GEOIP no-resolve matched a domain")
 	}
 	r.rules, err = compileRoutingRules("GEOIP,US,DIRECT\nMATCH,WARP", "", ip)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got, candidate := r.decide(context.Background(), target); got != routeDirect || candidate.String() != "203.0.113.8" {
+	if got, candidate, err := r.decide(context.Background(), target); err != nil || got != routeDirect || candidate.String() != "203.0.113.8" {
 		t.Fatalf("GEOIP resolved route: %v %v", got, candidate)
 	}
 
@@ -131,5 +131,44 @@ func TestExternalGeoDatabases(t *testing.T) {
 	groups, err := InspectGeoData(site, "geosite")
 	if err != nil || !strings.Contains(groups, "google") {
 		t.Fatalf("list groups: %v", err)
+	}
+}
+
+func TestGeoStrictWireTypesAndBoundedIndexes(t *testing.T) {
+	dir := t.TempDir()
+	ip := filepath.Join(dir, "geoip.dat")
+	site := filepath.Join(dir, "geosite.dat")
+	wrongPrefix := append(geoBytes(1, []byte{192, 0, 2, 0}), geoBytes(2, []byte{24})...)
+	if err := os.WriteFile(ip, geoTestGroup("wrong", wrongPrefix), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRoutingRulesWithGeo("GEOIP,wrong,DIRECT", "", ip); err == nil {
+		t.Fatal("invalid prefix fell back to /0")
+	}
+	wrongType := append(geoBytes(1, []byte{2}), geoBytes(2, []byte("example.com"))...)
+	if err := os.WriteFile(site, geoTestGroup("wrong", wrongType), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := ValidateRoutingRulesWithGeo("GEOSITE,wrong,DIRECT", site, ""); err == nil {
+		t.Fatal("invalid type fell back to substring")
+	}
+	for _, entry := range []struct {
+		kind string
+		data []byte
+	}{
+		{"site", geoTestGroup("test", geoDomain(2, "a.test", ""), geoDomain(2, "b.test", ""))},
+		{"ip", geoTestGroup("test", geoCIDR("192.0.2.0/24"), geoCIDR("198.51.100.0/24"))},
+	} {
+		var data []byte
+		if err := scanGeoProto(entry.data, func(_ int, _ uint64, d []byte, _ uint64) error { data = d; return nil }); err != nil {
+			t.Fatal(err)
+		}
+		if entry.kind == "site" {
+			if _, err := parseGeoSite(data, "", 1); err == nil {
+				t.Fatal("site exceeded index limit")
+			}
+		} else if _, err := parseGeoIP(data, 1); err == nil {
+			t.Fatal("IP exceeded index limit")
+		}
 	}
 }
