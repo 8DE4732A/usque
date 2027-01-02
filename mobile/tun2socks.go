@@ -66,7 +66,23 @@ func (c *Tun2SocksController) GetStatsJson() string {
 	return string(b)
 }
 
-func (c *Tun2SocksController) StartFull(tunFd int, localIPv4, localIPv6, dnsAddrs, firstHop, upstreamSocks5 string, mtu int) (err error) {
+func (c *Tun2SocksController) StartFull(tunFd int, localIPv4, localIPv6, dnsAddrs, firstHop, upstreamSocks5 string, mtu int) error {
+	return c.startFull(tunFd, localIPv4, localIPv6, dnsAddrs, firstHop, upstreamSocks5, mtu, nil, false)
+}
+
+// StartFullRules shares the SOCKS session's rule router and DNS mapping. The
+// SOCKS server owns upstream chaining, so the TUN bridge never double-chains.
+func (c *Tun2SocksController) StartFullRules(tunFd int, localIPv4, localIPv6, dnsAddrs, firstHop string, mtu int, core *TunnelController) error {
+	var router *ruleRouter
+	if core != nil {
+		core.mu.Lock()
+		router = core.rules
+		core.mu.Unlock()
+	}
+	return c.startFull(tunFd, localIPv4, localIPv6, dnsAddrs, firstHop, "", mtu, router, true)
+}
+
+func (c *Tun2SocksController) startFull(tunFd int, localIPv4, localIPv6, dnsAddrs, firstHop, upstreamSocks5 string, mtu int, router *ruleRouter, requireRules bool) (err error) {
 	dev, err := newFdTunDevice(tunFd, mtu)
 	if err != nil {
 		return err
@@ -91,6 +107,9 @@ func (c *Tun2SocksController) StartFull(tunFd int, localIPv4, localIPv6, dnsAddr
 			close(done)
 		}
 	}()
+	if requireRules && router == nil {
+		return errors.New("rule SOCKS controller is not ready")
+	}
 	if mtu < 1280 {
 		return errors.New("invalid MTU")
 	}
@@ -127,7 +146,7 @@ func (c *Tun2SocksController) StartFull(tunFd int, localIPv4, localIPv6, dnsAddr
 		return context.Canceled
 	}
 	go func() {
-		err := c.pumpTunFull(dev, ep, gStack, firstHop, upstreamSocks5, mtu)
+		err := c.pumpTunFull(dev, ep, gStack, firstHop, upstreamSocks5, mtu, router)
 		c.cancel()
 		_ = dev.Close()
 		ep.Close()
@@ -183,7 +202,7 @@ func (c *Tun2SocksController) WaitUntilStopped() {
 // Core pump
 // ────────────────────────────────────────────────────────────────────────────
 
-func (c *Tun2SocksController) pumpTunFull(fdDev *fdTunDevice, ep *countedEndpoint, gStack *stack.Stack, firstHop, upstreamSocks5 string, mtu int) error {
+func (c *Tun2SocksController) pumpTunFull(fdDev *fdTunDevice, ep *countedEndpoint, gStack *stack.Stack, firstHop, upstreamSocks5 string, mtu int, router *ruleRouter) error {
 	ctx, cancel := context.WithCancel(c.ctx)
 	defer cancel()
 	var flows sync.WaitGroup
@@ -209,7 +228,7 @@ func (c *Tun2SocksController) pumpTunFull(fdDev *fdTunDevice, ep *countedEndpoin
 		go func() {
 			defer flows.Done()
 			defer func() { <-tcpSlots }()
-			handleTCPRequest(ctx, r, firstHop, upstreamSocks5)
+			handleTCPRequest(ctx, r, firstHop, upstreamSocks5, router)
 		}()
 	})
 	gStack.SetTransportProtocolHandler(tcp.ProtocolNumber, tcpFwd.HandlePacket)
@@ -230,7 +249,7 @@ func (c *Tun2SocksController) pumpTunFull(fdDev *fdTunDevice, ep *countedEndpoin
 		go func() {
 			defer flows.Done()
 			defer func() { <-udpSlots; c.udpFlows.Add(-1) }()
-			handleUDPRequest(ctx, r, firstHop, upstreamSocks5)
+			handleUDPRequest(ctx, r, firstHop, upstreamSocks5, router)
 		}()
 		return true
 	})
@@ -317,7 +336,7 @@ func (c *Tun2SocksController) pumpTunFull(fdDev *fdTunDevice, ep *countedEndpoin
 // TCP / UDP handlers
 // ────────────────────────────────────────────────────────────────────────────
 
-func handleTCPRequest(ctx context.Context, r *tcp.ForwarderRequest, firstHop, upstreamSocks5 string) {
+func handleTCPRequest(ctx context.Context, r *tcp.ForwarderRequest, firstHop, upstreamSocks5 string, router *ruleRouter) {
 	dst := forwarderReqDst(r)
 
 	var wq waiter.Queue
@@ -334,6 +353,10 @@ func handleTCPRequest(ctx context.Context, r *tcp.ForwarderRequest, firstHop, up
 	stopIn := context.AfterFunc(ctx, func() { _ = inConn.Close() })
 	defer stopIn()
 
+	if router != nil && dst.Port() == 53 {
+		_ = router.serveDNSStream(ctx, inConn)
+		return
+	}
 	upConn, err := dialTCP(ctx, firstHop, upstreamSocks5, dst)
 	if err != nil {
 		logf("tun2socks: dial %s: %v", dst, err)
@@ -346,7 +369,7 @@ func handleTCPRequest(ctx context.Context, r *tcp.ForwarderRequest, firstHop, up
 	relayTCP(inConn, upConn)
 }
 
-func handleUDPRequest(ctx context.Context, r *udp.ForwarderRequest, firstHop, upstreamSocks5 string) {
+func handleUDPRequest(ctx context.Context, r *udp.ForwarderRequest, firstHop, upstreamSocks5 string, router *ruleRouter) {
 	dst := forwarderReqDstUDP(r)
 	var wq waiter.Queue
 	ep, tcpErr := r.CreateEndpoint(&wq)
@@ -358,6 +381,10 @@ func handleUDPRequest(ctx context.Context, r *udp.ForwarderRequest, firstHop, up
 	defer func() { _ = udpConn.Close() }()
 	stop := context.AfterFunc(ctx, func() { _ = udpConn.Close() })
 	defer stop()
+	if router != nil && dst.Port() == 53 {
+		router.serveDNSDatagrams(ctx, udpConn)
+		return
+	}
 	if upstreamSocks5 != "" {
 		// SOCKS5 CONNECT only carries TCP. DNS has a standard TCP framing;
 		// arbitrary UDP does not. Do not deliver UDP payloads to TCP services.

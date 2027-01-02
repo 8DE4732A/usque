@@ -110,19 +110,30 @@ type udpAssoc struct {
 	declaredPort uint16
 	client       netip.AddrPort // guarded by udpRegistry.mu
 
-	mu       sync.Mutex
-	closed   bool
-	up       [2]*udpUpstream // 0: udp4, 1: udp6
-	resolved map[string]resolved
+	mu          sync.Mutex
+	closed      bool
+	up          [2]*udpUpstream // 0: udp4, 1: udp6
+	resolved    map[string]resolved
+	routed      map[string]*routedUDPFlow
+	routeCtx    context.Context
+	routeCancel context.CancelFunc
 }
 
 func (a *udpAssoc) close() {
+	if a.routeCancel != nil {
+		a.routeCancel()
+	}
 	a.s.udp.remove(a)
 	a.mu.Lock()
 	a.closed = true
 	ups := a.up
 	a.up = [2]*udpUpstream{}
+	routed := a.routed
+	a.routed = nil
 	a.mu.Unlock()
+	for _, flow := range routed {
+		_ = flow.conn.Close()
+	}
 	for _, u := range ups {
 		if u != nil {
 			_ = u.pc.Close()
@@ -378,6 +389,31 @@ func (s *SOCKS5Server) handleClientDatagram(bp *[]byte, frame []byte, src netip.
 		s.cfg.Logger.Printf("udp from %s: no association for this source", src)
 		return
 	}
+	if s.cfg.DialRoutedUDP != nil {
+		host := d.domain
+		if host == "" {
+			host = d.ip.String()
+		}
+		if a.tryRouted(host, d.port, d.payload) {
+			release()
+			return
+		}
+		// DNS and protected dialing may block; use the bounded pool only
+		// for new routed flows, not every data packet.
+		select {
+		case udpResolveSem <- struct{}{}:
+		default:
+			release()
+			return
+		}
+		go func() {
+			defer func() { <-udpResolveSem; release() }()
+			ctx, cancel := context.WithTimeout(a.routeCtx, 10*time.Second)
+			defer cancel()
+			_ = a.sendRouted(ctx, host, d.port, d.payload)
+		}()
+		return
+	}
 	if d.domain == "" {
 		if err := a.send(netip.AddrPortFrom(d.ip, d.port), d.payload); err != nil {
 			s.cfg.Logger.Printf("udp to %s: %v", netip.AddrPortFrom(d.ip, d.port), err)
@@ -415,7 +451,9 @@ func (s *SOCKS5Server) handleUDPAssociate(c *net.TCPConn, r *socks5.Request) err
 	if !ok {
 		return fmt.Errorf("udp associate: bad peer %s", c.RemoteAddr())
 	}
-	a := &udpAssoc{s: s, peerIP: peer.Addr()}
+	routeCtx, routeCancel := context.WithCancel(s.ctx)
+	a := &udpAssoc{s: s, peerIP: peer.Addr(), routeCtx: routeCtx, routeCancel: routeCancel}
+	defer routeCancel()
 	a.declaredPort = uint16(r.DstPort[0])<<8 | uint16(r.DstPort[1])
 
 	bnd, ok := addrPortOf(c.LocalAddr())
