@@ -332,15 +332,17 @@ func (s *SOCKS5Server) listenUDP(ctx context.Context, network string) (net.Packe
 	if s.cfg.ListenUDP != nil {
 		return s.cfg.ListenUDP(ctx, network)
 	}
-	ap := netip.AddrPortFrom(netip.IPv4Unspecified(), 0)
-	if network == "udp6" {
-		ap = netip.AddrPortFrom(netip.IPv6Unspecified(), 0)
+	// WireGuard netstack's ListenUDPAddrPort passes the literal address to
+	// gVisor with NIC=1. A zero address is not interpreted as an OS wildcard:
+	// IPv4 can bind yet fail writes with "network is unreachable", and IPv6
+	// may reject the bind. Bind the actual tunnel address of the right family.
+	for _, addr := range s.cfg.TunUDPAddrs {
+		addr = addr.Unmap()
+		if (network == "udp4" && addr.Is4()) || (network == "udp6" && addr.Is6()) {
+			return s.cfg.TunNet.ListenUDPAddrPort(netip.AddrPortFrom(addr, 0))
+		}
 	}
-	pc, err := s.cfg.TunNet.ListenUDPAddrPort(ap)
-	if err != nil {
-		return nil, err
-	}
-	return pc, nil
+	return nil, fmt.Errorf("no assigned tunnel address for %s", network)
 }
 
 func (s *SOCKS5Server) serveUDP(conn *net.UDPConn) error {
