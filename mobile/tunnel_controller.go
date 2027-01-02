@@ -262,7 +262,7 @@ func (c *TunnelController) StartSocksAsync(configJson, listenAddr, dnsAddrs, sni
 	if listenAddr == "" {
 		listenAddr = "127.0.0.1:1080"
 	}
-	server, err := internal.NewSOCKS5Server(internal.SOCKS5Config{Addr: listenAddr, Resolver: resolver, TunNet: tunNet, UDPTimeout: 60 * time.Second})
+	server, err := internal.NewSOCKS5Server(internal.SOCKS5Config{Addr: listenAddr, Resolver: resolver, TunNet: tunNet, TunUDPAddrs: addresses, UDPTimeout: 60 * time.Second})
 	if err != nil {
 		closeDev()
 		return err

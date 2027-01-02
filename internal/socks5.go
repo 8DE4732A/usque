@@ -6,6 +6,7 @@ import (
 	"io"
 	"log"
 	"net"
+	"net/netip"
 	"sync"
 	"time"
 
@@ -20,7 +21,9 @@ type SOCKS5Config struct {
 	Password string
 	Resolver *TunnelDNSResolver
 	TunNet   *netstack.Net
-	DialTCP  func(ctx context.Context, network, address string) (net.Conn, error)
+	// TunUDPAddrs are the actual addresses assigned to TunNet, not wildcards.
+	TunUDPAddrs []netip.Addr
+	DialTCP     func(ctx context.Context, network, address string) (net.Conn, error)
 	// ListenUDP opens an upstream UDP socket for network "udp4" or "udp6". Defaults to TunNet.
 	ListenUDP  func(ctx context.Context, network string) (net.PacketConn, error)
 	TCPOnly    bool
@@ -53,6 +56,16 @@ func NewSOCKS5Server(cfg SOCKS5Config) (*SOCKS5Server, error) {
 	}
 	if (cfg.DialTCP == nil || (!cfg.TCPOnly && cfg.ListenUDP == nil)) && cfg.TunNet == nil {
 		return nil, errors.New("socks5: TunNet is required")
+	}
+	if !cfg.TCPOnly && cfg.ListenUDP == nil {
+		if len(cfg.TunUDPAddrs) == 0 {
+			return nil, errors.New("socks5: actual tunnel UDP bind addresses are required")
+		}
+		for _, a := range cfg.TunUDPAddrs {
+			if !a.IsValid() || a.IsUnspecified() || a.IsMulticast() {
+				return nil, errors.New("socks5: invalid tunnel UDP bind address")
+			}
+		}
 	}
 	if cfg.Logger == nil {
 		cfg.Logger = log.Default()
